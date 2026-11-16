@@ -22,6 +22,7 @@ import { uiServer } from './ui.mjs'
 import { chromeAvailable, chromeServer } from './chrome.mjs'
 import { visionServer } from './vision.mjs'
 import { screenServer } from './screen.mjs'
+import { appsServer } from './apps.mjs'
 import { consentServer } from './consent.mjs'
 import { homedir, tmpdir } from 'node:os'
 import { mkdirSync, readFileSync, realpathSync } from 'node:fs'
@@ -632,6 +633,16 @@ const PROMPT_SCREEN = `Their screen:
 - Answer in a sentence or two, spoken. Do not read out long text unless asked.
 
 `
+const PROMPT_APPS = `Their apps:
+- \`mcp__jarvis_apps__open_app\` starts an installed app by name — Spotify, ChatGPT,
+  Chrome, VS Code, anything in the Start Menu. Use it for "open Spotify".
+- It only launches. You cannot click or type inside the app afterwards; do not
+  claim you did. If they ask for more than opening it, say what you can do.
+- If it lists several matches, ask which one in a few words. If none, say the app
+  is not installed and offer \`open_url\` for the website.
+- Opening apps is routine: do it, then say "Opened Spotify." No narration first.
+
+`
 const PROMPT_TOOLS = `Using tools:
 - You have real tools on this machine. Use them rather than guessing.
 - Never narrate that you're about to use one. No "Let me search for that" or
@@ -651,6 +662,7 @@ const SYSTEM_PROMPT = [
   DISABLED.has('browser') ? '' : PROMPT_BROWSER,
   DISABLED.has('camera') ? '' : PROMPT_EYES,
   DISABLED.has('screen') ? '' : PROMPT_SCREEN,
+  DISABLED.has('apps') ? '' : PROMPT_APPS,
   PROMPT_TOOLS,
 ].join('')
 
@@ -1488,6 +1500,8 @@ wss.on('connection', (socket) => {
         ...(DISABLED.has('camera') ? {} : { jarvis_eyes: visionServer(ask) }),
         // The desktop. No round trip to the page: the bridge reads the display.
         ...(DISABLED.has('screen') ? {} : { jarvis_screen: screenServer() }),
+        // The user's installed apps, launched by name.
+        ...(DISABLED.has('apps') ? {} : { jarvis_apps: appsServer() }),
       },
       // A plain system prompt, not the claude_code preset. The preset is
       // tuned for a coding agent — verbose, file-oriented, and a large chunk

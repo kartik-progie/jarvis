@@ -164,6 +164,12 @@ export function decideTool(name, allowWrites = false) {
     // verb rules below would read `see` as a write and hold it back.
     if (server === 'jarvis_screen') return true
 
+    // Launching an app or a web address. It starts something and does nothing
+    // inside it, the same weight as clicking its icon, and the verb rules below
+    // would otherwise read `open_app` as a write. Typing, clicking and sending
+    // inside an app stay behind the usual gates.
+    if (server === 'jarvis_apps') return true
+
     const tool = mcpToolOf(name)
     if (EFFECTFUL_VERB.test(tool) && !VETO_EXEMPT.has(`${server}__${tool}`)) {
       return allowWrites
