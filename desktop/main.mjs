@@ -331,7 +331,10 @@ function watchPhase() {
   ipcMain.on('jarvis:phase', (_event, phase) => {
     console.log(`[face] phase: ${phase}`)
     if (!win) return
-    if ((phase === 'waking' || phase === 'listening') && !win.isVisible()) {
+    // Started hidden means voice only: the window must not pop up over the
+    // user's screen on every wake — it ended up in their screenshots. The tray
+    // icon and Ctrl+Alt+J still show it on demand.
+    if (!process.argv.includes('--hidden') && (phase === 'waking' || phase === 'listening') && !win.isVisible()) {
       win.showInactive()
     }
     if (phase === 'dormant' && win.isVisible() && !win.isFocused()) {

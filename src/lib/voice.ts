@@ -367,6 +367,8 @@ export const diag = {
  *  the difference between debugging it and speculating about it. */
 function drop(why: string) {
   diag.dropped = why
+  // The tray app has no window to look at; its terminal shows lines tagged [jarvis].
+  console.log(`[jarvis] voice dropped a segment: ${why}`)
 }
 
 if (typeof window !== 'undefined') {
@@ -480,6 +482,7 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
 
       diag.heard = said
       diag.heardAt = Date.now()
+      console.log(`[jarvis] heard (${mode}): "${said}"`)
 
       if (mode === 'wake') {
         if (WAKE.test(said) && Date.now() - lastWake > WAKE_DEBOUNCE) {

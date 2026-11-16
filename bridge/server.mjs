@@ -21,6 +21,7 @@ import { displayServer } from './panels.mjs'
 import { uiServer } from './ui.mjs'
 import { chromeAvailable, chromeServer } from './chrome.mjs'
 import { visionServer } from './vision.mjs'
+import { screenServer } from './screen.mjs'
 import { consentServer } from './consent.mjs'
 import { homedir, tmpdir } from 'node:os'
 import { mkdirSync, readFileSync, realpathSync } from 'node:fs'
@@ -618,6 +619,19 @@ const PROMPT_EYES = `Your eyes:
   list of pictures. They know what their own hands look like.
 
 `
+const PROMPT_SCREEN = `Their screen:
+- \`mcp__jarvis_screen__see\` shows you the user's real desktop. Use it for "what's
+  on my screen", "explain this", "read this error", "what am I looking at".
+- \`mcp__jarvis_screen__screenshot\` saves a picture to their Pictures folder. Use
+  it for "take a screenshot". Say it is saved; do not read the path aloud.
+- \`mcp__jarvis_screen__open_screenshots\` opens that folder in File Explorer, for
+  "open the screenshots folder".
+- Never use the automated browser's screenshot for either — it is a different,
+  usually blank, window that is not the user's screen.
+- Only on request. A screen can hold private things.
+- Answer in a sentence or two, spoken. Do not read out long text unless asked.
+
+`
 const PROMPT_TOOLS = `Using tools:
 - You have real tools on this machine. Use them rather than guessing.
 - Never narrate that you're about to use one. No "Let me search for that" or
@@ -636,6 +650,7 @@ const SYSTEM_PROMPT = [
   DISABLED.has('interface') ? '' : PROMPT_INTERFACE,
   DISABLED.has('browser') ? '' : PROMPT_BROWSER,
   DISABLED.has('camera') ? '' : PROMPT_EYES,
+  DISABLED.has('screen') ? '' : PROMPT_SCREEN,
   PROMPT_TOOLS,
 ].join('')
 
@@ -1471,6 +1486,8 @@ wss.on('connection', (socket) => {
           : { jarvis_chrome: chromeServer({ allowWrites: ALLOW_WRITES }) }),
         // The camera, which unlike everything else here has to ask and wait.
         ...(DISABLED.has('camera') ? {} : { jarvis_eyes: visionServer(ask) }),
+        // The desktop. No round trip to the page: the bridge reads the display.
+        ...(DISABLED.has('screen') ? {} : { jarvis_screen: screenServer() }),
       },
       // A plain system prompt, not the claude_code preset. The preset is
       // tuned for a coding agent — verbose, file-oriented, and a large chunk

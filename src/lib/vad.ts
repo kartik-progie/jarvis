@@ -202,7 +202,6 @@ export async function startVad(h: VadHandlers): Promise<Vad> {
 
   const tick = () => {
     if (stopped) return
-    raf = requestAnimationFrame(tick)
 
     const energy = rms()
     smoothEnergy += (energy - smoothEnergy) * 0.5
@@ -250,11 +249,35 @@ export async function startVad(h: VadHandlers): Promise<Vad> {
     }
   }
 
+  // A timer, not requestAnimationFrame. A window that is not on screen gets
+  // about one animation frame a second, which left the ear sampling the room
+  // once a second and never confirming a word. Timers keep their pace because
+  // the tray app turns background throttling off.
+  const loop = setInterval(tick, 16)
   tick()
+
+  // A hidden window has nobody watching the meter, so say how the ear is doing
+  // in the terminal: whether frames are running at all, and how loud the room is.
+  let frames = 0
+  const countFrames = () => {
+    frames++
+    if (!stopped) requestAnimationFrame(countFrames)
+  }
+  countFrames()
+  const heartbeat = setInterval(() => {
+    if (stopped) return clearInterval(heartbeat)
+    const track = stream.getAudioTracks()[0]
+    console.log(
+      `[jarvis] ear: frames=${frames} ctx=${ctx.state} track=${track?.readyState}/${track?.muted ? 'muted' : 'live'}` +
+        ` energy=${smoothEnergy.toFixed(4)} floor=${floor.toFixed(4)} threshold=${threshold.toFixed(4)} speaking=${speaking}`,
+    )
+    frames = 0
+  }, 5000)
 
   return {
     stop: () => {
       stopped = true
+      clearInterval(loop)
       cancelAnimationFrame(raf)
       discardRecorder()
       try {
