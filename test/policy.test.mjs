@@ -56,11 +56,11 @@ test('a dangling symlink is judged by where it points, not where it sits', () =>
   const outside = mkdtempSync(join(homedir(), '.jarvis-test-outside-'))
   const link = join(workspace, 'dangling.txt')
   try {
-    symlinkSync(join(outside, 'would-be-created.txt'), link)
-  } catch {
-    return // no symlinks on this filesystem
-  }
-  try {
+    try {
+      symlinkSync(join(outside, 'would-be-created.txt'), link)
+    } catch {
+      return // no symlinks on this filesystem
+    }
     assert.equal(allowed('Write', { file_path: link }, true), false)
     assert.equal(allowed('Read', { file_path: link }), false)
     const loop = join(workspace, 'loop')

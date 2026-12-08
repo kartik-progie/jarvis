@@ -19,33 +19,33 @@
 
 /** Said as soon as the first tool fires, before any answer exists. */
 const WORKING = [
-  'Working on it, sir.',
-  'Compiling.',
-  'Retrieving.',
-  'Accessing the archive.',
-  'Cross-referencing.',
-  'Running the query now.',
+  'Give me a second.',
+  'On it. Try not to miss me.',
+  'Digging.',
+  'Fine, looking.',
+  'Hang on.',
+  'Working. You could say thanks.',
+  'One moment of your precious time.',
   'Searching.',
-  'Under way.',
 ]
 
 /** Acknowledging an order where no tool is involved. */
 const ACKNOWLEDGE = [
-  'As you wish, sir.',
-  'Very good, sir.',
-  'Certainly.',
+  'Sure, why not.',
+  'Yeah, okay.',
+  'Fine.',
   'Understood.',
   'Consider it done.',
-  'Directly, sir.',
+  'If you insist.',
 ]
 
 /** Answering to his name, before the user has said what they want. */
 const ATTENTION = [
-  'Yes, sir?',
-  'Sir?',
-  'At your service, sir.',
-  'Standing by.',
-  'Awake, sir.',
+  'Yeah?',
+  "I'm listening. Unfortunately.",
+  'Go on.',
+  'What now?',
+  'Still here.',
 ]
 
 /**

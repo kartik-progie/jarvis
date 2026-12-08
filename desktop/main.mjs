@@ -230,7 +230,14 @@ function createWindow() {
 
   // A link in a HUD panel should open in the real browser, not replace JARVIS.
   win.webContents.setWindowOpenHandler(({ url }) => {
-    void shell.openExternal(url)
+    try {
+      const parsed = new URL(url)
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        void shell.openExternal(parsed.href)
+      }
+    } catch {
+      // ignore malformed URLs
+    }
     return { action: 'deny' }
   })
 
