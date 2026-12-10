@@ -149,7 +149,9 @@ function scheduleReconnect() {
   attempt += 1
   clearTimeout(reconnectTimer)
   reconnectTimer = window.setTimeout(() => {
-    void connect().catch(() => {})
+    void connect().catch(() => {
+      scheduleReconnect()
+    })
   }, delay)
 }
 

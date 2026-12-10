@@ -10,7 +10,9 @@ let analyser: AnalyserNode | null = null
 let buf: Uint8Array | null = null
 
 export async function getMic(): Promise<MediaStream> {
-  if (stream) return stream
+  if (stream && stream.getAudioTracks().some((t) => t.readyState === 'live')) {
+    return stream
+  }
   stream = await navigator.mediaDevices.getUserMedia({
     audio: {
       echoCancellation: true,

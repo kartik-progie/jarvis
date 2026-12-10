@@ -1104,11 +1104,21 @@ const handleRequest = async (req, res) => {
       return res.end('no text')
     }
     const tts = new MsEdgeTTS()
+    let ttsTimedOut = false
+    const ttsTimer = setTimeout(() => {
+      ttsTimedOut = true
+      try {
+        tts.close()
+      } catch {
+        /* ignore */
+      }
+    }, 12_000)
     try {
       await tts.setMetadata(
         EDGE_VOICE,
         OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3,
       )
+      if (ttsTimedOut) throw new Error('Edge TTS timed out')
       const { audioStream } = tts.toStream(text)
       res.writeHead(200, {
         ...cors,
@@ -1117,6 +1127,7 @@ const handleRequest = async (req, res) => {
       })
       let bytes = 0
       for await (const chunk of audioStream) {
+        if (ttsTimedOut) break
         const buf = Buffer.from(chunk)
         bytes += buf.length
         res.write(buf)
@@ -1131,6 +1142,7 @@ const handleRequest = async (req, res) => {
       }
       return res.end()
     } finally {
+      clearTimeout(ttsTimer)
       try {
         tts.close()
       } catch {
@@ -1201,6 +1213,7 @@ const handleRequest = async (req, res) => {
           method: 'POST',
           headers: { 'xi-api-key': eKey },
           body: form,
+          signal: AbortSignal.timeout(12_000),
         })
         if (upstream.ok) {
           const data = await upstream.json()
@@ -1465,6 +1478,7 @@ wss.on('connection', (socket) => {
     })
 
     let queue = Promise.resolve()
+    let turnSeq = 0
 
     socket.on('message', (raw) => {
       let msg
@@ -1475,6 +1489,7 @@ wss.on('connection', (socket) => {
       }
 
       if (msg.type === 'interrupt') {
+        turnSeq++
         gemini.interrupt()
         return
       }
@@ -1482,17 +1497,25 @@ wss.on('connection', (socket) => {
       if (msg.type === 'ask' && typeof msg.text === 'string') {
         const text = msg.text
         const id = typeof msg.id === 'string' ? msg.id : null
-        noteUserUtterance(text)
+        const mySeq = ++turnSeq
+        // Preempt any in-flight turn immediately so a new ask never sits behind
+        // a slow or stalled previous turn.
+        gemini.interrupt()
         queue = queue.then(async () => {
+          if (mySeq !== turnSeq) return
+          noteUserUtterance(text)
           answering = id
           try {
             const result = await gemini.ask(text, {
-              onDelta: (delta) => sendTurn({ type: 'text', delta }),
+              onDelta: (delta) => {
+                if (mySeq === turnSeq) sendTurn({ type: 'text', delta })
+              },
             })
-            if (!result.interrupted) {
+            if (!result.interrupted && mySeq === turnSeq) {
               sendTurn({ type: 'done', text: result.text, costUsd: 0 })
             }
           } catch (err) {
+            if (mySeq !== turnSeq) return
             const message = err instanceof Error ? err.message : String(err)
             console.error('[jarvis] gemini error:', message)
             sendTurn({ type: 'error', message })

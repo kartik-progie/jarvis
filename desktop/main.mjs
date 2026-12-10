@@ -23,7 +23,7 @@ import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
-import { join, extname, normalize } from 'node:path'
+import { join, extname, normalize, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { withSavedSettings } from '../bridge/env.mjs'
 
@@ -77,8 +77,13 @@ let tray = null
 let win = null
 let termWin = null
 let bridge = null
+let bridgePort = 8787
+let bridgeRestarts = 0
+let bridgeRestartTimer = null
+let bridgeStartedAt = 0
 let origin = null
 let quitting = false
+let restartingBridge = false
 
 /** Serve dist/ on the first free port the bridge will accept. */
 function serveFace() {
@@ -88,7 +93,10 @@ function serveFace() {
     if (rel.endsWith('/')) rel += 'index.html'
     // Normalise before joining so ../.. cannot climb out of dist/.
     const file = join(DIST, normalize(rel).replace(/^([/\\])+/, ''))
-    const target = file.startsWith(DIST) && existsSync(file) ? file : join(DIST, 'index.html')
+    const target =
+      (file === DIST || file.startsWith(DIST + sep)) && existsSync(file)
+        ? file
+        : join(DIST, 'index.html')
     try {
       const body = await readFile(target)
       res.writeHead(200, {
@@ -130,15 +138,28 @@ function serveFace() {
  * the window could not hear a word and gave no sign why. withSavedSettings()
  * fills those gaps; anything the launching shell does set still wins.
  */
+function notifyTerminalError(message) {
+  lastError = message
+  if (termWin && !termWin.isDestroyed()) {
+    termWin.webContents.send('rika:error', message)
+  }
+}
+
 function startBridge() {
+  if (bridgeRestartTimer) {
+    clearTimeout(bridgeRestartTimer)
+    bridgeRestartTimer = null
+  }
   const saved = withSavedSettings()
+  bridgePort = Number(saved.env.JARVIS_BRIDGE_PORT) || 8787
   if (saved.filled.length) {
     console.log(`[desktop] read from saved settings: ${saved.filled.join(', ')}`)
   }
+  bridgeStartedAt = Date.now()
   // Plain `node`, not this process with ELECTRON_RUN_AS_NODE: the bridge
   // spawns the Claude CLI underneath it, and that flag would be inherited by
   // everything below. The repo already requires Node to exist.
-  bridge = spawn('node', [join(ROOT, 'bridge', 'server.mjs')], {
+  const proc = spawn('node', [join(ROOT, 'bridge', 'server.mjs')], {
     cwd: ROOT,
     env: saved.env,
     // No `shell: true`. node.exe is a real executable on every platform this
@@ -146,23 +167,66 @@ function startBridge() {
     // as an argument — which Node now warns about for good reason.
     stdio: ['ignore', 'pipe', 'pipe'],
   })
+  bridge = proc
   const log = (prefix) => (d) =>
     String(d)
       .split('\n')
       .filter(Boolean)
       .forEach((line) => console.log(`${prefix} ${line}`))
-  bridge.stdout.on('data', log('[bridge]'))
-  bridge.stderr.on('data', log('[bridge!]'))
-  bridge.on('exit', (code) => {
+  proc.stdout.on('data', log('[bridge]'))
+  proc.stderr.on('data', log('[bridge!]'))
+  proc.on('exit', (code) => {
     console.log(`[desktop] bridge exited (${code})`)
-    bridge = null
+    if (bridge === proc) bridge = null
+    if (quitting || restartingBridge) return
+    // If it ran cleanly for >30s, reset the crash backoff counter.
+    if (Date.now() - bridgeStartedAt > 30_000) bridgeRestarts = 0
+    bridgeRestarts += 1
+    const delay = Math.min(1000 * 2 ** (bridgeRestarts - 1), 15_000)
+    console.warn(`[desktop] bridge crashed — restarting in ${delay}ms (attempt ${bridgeRestarts})`)
+    notifyTerminalError(`Brain crashed (code ${code ?? '?'}) — restarting in ${Math.round(delay / 1000)}s…`)
+    bridgeRestartTimer = setTimeout(() => {
+      bridgeRestartTimer = null
+      if (!quitting) startBridge()
+    }, delay)
   })
 }
 
 function stopBridge() {
-  if (!bridge) return
-  bridge.kill()
+  if (bridgeRestartTimer) {
+    clearTimeout(bridgeRestartTimer)
+    bridgeRestartTimer = null
+  }
+  const proc = bridge
+  if (!proc) return Promise.resolve()
   bridge = null
+  return new Promise((resolve) => {
+    let settled = false
+    const done = () => {
+      if (settled) return
+      settled = true
+      resolve()
+    }
+    proc.once('exit', done)
+    setTimeout(done, 3000)
+    try {
+      proc.kill()
+    } catch {
+      done()
+    }
+  })
+}
+
+async function restartBridge() {
+  if (restartingBridge) return
+  restartingBridge = true
+  try {
+    await stopBridge()
+    bridgeRestarts = 0
+    if (!quitting) startBridge()
+  } finally {
+    restartingBridge = false
+  }
 }
 
 function createWindow() {
@@ -172,7 +236,7 @@ function createWindow() {
     show: false,
     backgroundColor: '#05070b',
     autoHideMenuBar: true,
-    title: 'J.A.R.V.I.S.',
+    title: 'R.I.K.A.',
     webPreferences: {
       preload: join(ROOT, 'desktop', 'preload.cjs'),
       contextIsolation: true,
@@ -299,6 +363,8 @@ function createTerminalWindow() {
   termWin.webContents.on('did-finish-load', () => {
     if (termWin && !termWin.isDestroyed()) {
       termWin.webContents.send('rika:phase', lastPhase)
+      if (lastTurns.length) termWin.webContents.send('rika:turns', lastTurns)
+      if (lastError) termWin.webContents.send('rika:error', lastError)
     }
   })
 
@@ -345,11 +411,15 @@ function buildTray() {
       label: 'Start at login',
       type: 'checkbox',
       checked: app.getLoginItemSettings().openAtLogin,
-      click: (item) => app.setLoginItemSettings({ openAtLogin: item.checked, args: ['--hidden'] }),
+      click: (item) =>
+        app.setLoginItemSettings({
+          openAtLogin: item.checked,
+          args: app.isPackaged ? ['--hidden'] : [join(ROOT, 'desktop', 'main.mjs'), '--hidden'],
+        }),
     },
     {
       label: 'Restart the brain',
-      click: () => { stopBridge(); startBridge() },
+      click: () => { void restartBridge() },
     },
     { label: 'Open in browser', click: () => origin && shell.openExternal(origin) },
     { type: 'separator' },
@@ -361,6 +431,8 @@ function buildTray() {
 }
 
 let lastPhase = 'dormant'
+let lastTurns = []
+let lastError = null
 
 function watchPhase() {
   ipcMain.on('jarvis:phase', (_event, phase) => {
@@ -372,12 +444,14 @@ function watchPhase() {
   })
 
   ipcMain.on('rika:turns', (_event, turns) => {
+    if (Array.isArray(turns)) lastTurns = turns
     if (termWin && !termWin.isDestroyed()) {
       termWin.webContents.send('rika:turns', turns)
     }
   })
 
   ipcMain.on('rika:error', (_event, error) => {
+    lastError = error || null
     if (termWin && !termWin.isDestroyed()) {
       termWin.webContents.send('rika:error', error)
     }
@@ -405,44 +479,60 @@ function watchPhase() {
 if (!app.requestSingleInstanceLock()) {
   app.quit()
 } else {
-  app.on('second-instance', () => { win?.show(); win?.focus() })
-
-  app.whenReady().then(async () => {
-    if (!existsSync(join(DIST, 'index.html'))) {
-      console.error('[desktop] dist/ is missing — run `npm run build` first.')
-      app.quit()
-      return
-    }
-    origin = await serveFace()
-    console.log(`[desktop] serving the face on ${origin}`)
-    startBridge()
-    // Wait until the bridge HTTP/WS server is actually listening before loading
-    // the renderer, so /health and /tts never race against bridge startup.
-    for (let i = 0; i < 40; i++) {
-      try {
-        const r = await fetch('http://127.0.0.1:8787/health')
-        if (r.ok) break
-      } catch {
-        // still starting
-      }
-      await new Promise((r) => setTimeout(r, 200))
-    }
-    watchPhase()
-    await createWindow()
-    await createTerminalWindow()
-    buildTray()
-    globalShortcut.register('Control+Alt+J', toggleWindow)
-    globalShortcut.register('Control+Alt+R', toggleTerminal)
-    // Launched by the login item, or by hand with --hidden: stay out of sight.
-    // Otherwise show ONLY the compact Rika Terminal window (reactor stays
-    // hidden in the background driving the bridge & voice engine).
-    if (!process.argv.includes('--hidden')) {
-      termWin.show()
-      termWin.moveTop()
-      termWin.focus()
-    }
-    console.log(`[desktop] ready — Rika Terminal visible=${termWin.isVisible()} (Ctrl+Alt+R)`)
+  app.on('second-instance', () => {
+    const target = termWin ?? win
+    if (!target) return
+    if (target.isMinimized()) target.restore()
+    target.show()
+    target.focus()
   })
+
+  app
+    .whenReady()
+    .then(async () => {
+      if (!existsSync(join(DIST, 'index.html'))) {
+        console.error('[desktop] dist/ is missing — run `npm run build` first.')
+        app.quit()
+        return
+      }
+      origin = await serveFace()
+      console.log(`[desktop] serving the face on ${origin}`)
+      startBridge()
+      // Wait until the bridge HTTP/WS server is actually listening before loading
+      // the renderer, so /health and /tts never race against bridge startup.
+      for (let i = 0; i < 40; i++) {
+        try {
+          const r = await fetch(`http://127.0.0.1:${bridgePort}/health`)
+          if (r.ok) break
+        } catch {
+          // still starting
+        }
+        await new Promise((r) => setTimeout(r, 200))
+      }
+      watchPhase()
+      await createWindow()
+      await createTerminalWindow()
+      buildTray()
+      if (!globalShortcut.register('Control+Alt+J', toggleWindow)) {
+        console.warn('[desktop] failed to register global shortcut Ctrl+Alt+J')
+      }
+      if (!globalShortcut.register('Control+Alt+R', toggleTerminal)) {
+        console.warn('[desktop] failed to register global shortcut Ctrl+Alt+R')
+      }
+      // Launched by the login item, or by hand with --hidden: stay out of sight.
+      // Otherwise show ONLY the compact Rika Terminal window (reactor stays
+      // hidden in the background driving the bridge & voice engine).
+      if (!process.argv.includes('--hidden')) {
+        termWin.show()
+        termWin.moveTop()
+        termWin.focus()
+      }
+      console.log(`[desktop] ready — Rika Terminal visible=${termWin.isVisible()} (Ctrl+Alt+R)`)
+    })
+    .catch((err) => {
+      console.error('[desktop] startup failed:', err)
+      app.quit()
+    })
 
   app.on('window-all-closed', () => {}) // tray app: outliving its window is the point
   app.on('before-quit', () => { quitting = true })

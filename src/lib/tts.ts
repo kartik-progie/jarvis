@@ -348,6 +348,7 @@ export function createSpeaker(): Speaker {
 
   let currentAudio: HTMLAudioElement | null = null
   let nativeInFlight = false
+  let fetchAbort = new AbortController()
   let drained: Array<() => void> = []
 
   const settleDrained = () => {
@@ -389,7 +390,7 @@ export function createSpeaker(): Speaker {
       // ElevenLabs, which makes the one field naming the engine useless
       // exactly when you are trying to work out which engine is at fault.
       diag.engine = 'elevenlabs'
-      return fetchCloudAudio(text).catch(() => null)
+      return fetchCloudAudio(text, fetchAbort.signal).catch(() => null)
     }
     if (TTS_ENGINE === 'kokoro' && !kokoro.isUnavailable()) {
       diag.engine = 'kokoro'
@@ -446,12 +447,12 @@ export function createSpeaker(): Speaker {
         if (item.clipUrl) {
           const fallback = await synthesise(item.text)
           if (fallback && !cancelled) {
-            await playUrl(fallback, item.text)
-            return
+            const ok = await playUrl(fallback, item.text)
+            if (ok || cancelled) return
           }
-        } else {
-          return
         }
+        // Otherwise fall through to speakNative so a failed cloud audio blob
+        // doesn't leave the sentence unspoken.
       }
 
       const spoke = await speakNative(item.text)
@@ -468,7 +469,7 @@ export function createSpeaker(): Speaker {
         diag.engine = 'elevenlabs'
         console.warn('[jarvis] system voice is not producing sound — using the bridge speech proxy from here on')
       }
-      const rescue = await fetchCloudAudio(item.text).catch(() => null)
+      const rescue = await fetchCloudAudio(item.text, fetchAbort.signal).catch(() => null)
       if (rescue && !cancelled) {
         diag.rescued++
         await playUrl(rescue, item.text)
@@ -641,9 +642,18 @@ export function createSpeaker(): Speaker {
 
       let done = false
       let startedPlaying = false
+      let stallTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+        if (!done && !startedPlaying) {
+          diag.failures++
+          diag.lastError = 'play-timeout'
+          finish(false)
+        }
+      }, 12_000)
       const finish = (ok: boolean) => {
         if (done) return
         done = true
+        if (stallTimer) clearTimeout(stallTimer)
+        stallTimer = null
         cancelAnimationFrame(raf)
         outLevel = 0.12
         if (url.startsWith('blob:')) URL.revokeObjectURL(url)
@@ -655,6 +665,10 @@ export function createSpeaker(): Speaker {
       // verdict — and the T self-test — tell the truth on the premium path.
       audio.onplaying = () => {
         startedPlaying = true
+        if (stallTimer) {
+          clearTimeout(stallTimer)
+          stallTimer = null
+        }
         diag.started++
         diag.lastError = ''
       }
@@ -739,6 +753,8 @@ export function createSpeaker(): Speaker {
     cancel() {
       if (cancelled) return
       cancelled = true
+      fetchAbort.abort()
+      fetchAbort = new AbortController()
       buffer = ''
       queue.length = 0
       // Keep the echo tail: the words already in the air still have to be
@@ -768,13 +784,18 @@ export function createSpeaker(): Speaker {
 
 /** Only used when USE_ELEVENLABS is on. Bridge proxy first (it already holds
  *  the key), then a direct key, then null to fall back to the native voice. */
-async function fetchCloudAudio(text: string): Promise<string | null> {
+async function fetchCloudAudio(text: string, outerSignal?: AbortSignal): Promise<string | null> {
+  const mkSignal = () => {
+    const timeout = AbortSignal.timeout(10_000)
+    return outerSignal ? AbortSignal.any([outerSignal, timeout]) : timeout
+  }
   if (BACKEND === 'bridge') {
     try {
       const res = await fetch(`${BRIDGE_HTTP_URL}/tts`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ text }),
+        signal: mkSignal(),
       })
       if (res.ok) return URL.createObjectURL(await res.blob())
     } catch {
@@ -802,6 +823,7 @@ async function fetchCloudAudio(text: string): Promise<string | null> {
               speed: 1.05,
             },
           }),
+          signal: mkSignal(),
         },
       )
       if (res.ok) return URL.createObjectURL(await res.blob())

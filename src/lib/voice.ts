@@ -55,6 +55,8 @@ export type Voice = {
   stop: () => void
   /** True while a recogniser is actually running. */
   live: () => boolean
+  /** Immediately sync the VAD echo-guard with current phase/playback. */
+  syncGuard?: () => void
 }
 
 // ---------------------------------------------------------------------------
@@ -294,9 +296,11 @@ const STOP = new Set(
  * mangles its own playback badly enough that a substring match rarely holds,
  * but the *words* survive.
  */
-function isEcho(heard: string, spoken: string): boolean {
+function isEcho(heard: string, spoken: string, mode?: VoiceMode): boolean {
   if (!spoken) return false
-  if (OVERRIDE.test(heard)) return false
+  // In wake mode, Rika's own intro ("Rika here...") contains her name, so never
+  // let OVERRIDE bypass echo filtering while waiting for a wake word.
+  if (mode !== 'wake' && OVERRIDE.test(heard)) return false
 
   const all = norm(heard).split(' ').filter(Boolean)
   if (!all.length) return true
@@ -450,14 +454,14 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
    * now, not the one they interrupted.
    */
   const transcribe = async (blob: Blob) => {
-    const mode = h.mode()
-    if (mode === 'deaf') return
+    if (h.mode() === 'deaf') return
     const t0 = performance.now()
     try {
       const res = await fetch(`${BRIDGE_HTTP_URL}/stt`, {
         method: 'POST',
         headers: { 'content-type': blob.type || 'audio/webm' },
         body: blob,
+        signal: AbortSignal.timeout(12_000),
       })
       diag.idleMs = Math.round(performance.now() - t0)
       if (!res.ok) {
@@ -480,9 +484,14 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
         return
       }
 
+      // Re-read mode AFTER the async /stt round-trip so a phase change during
+      // transcription routes the utterance using the live mode.
+      const mode = h.mode()
+      if (mode === 'deaf') return
+
       // His own voice, come back through the microphone. The raised guard
       // threshold stops most of it at the door; this catches the rest.
-      if (isEcho(said, speakingNow())) {
+      if (isEcho(said, speakingNow(), mode)) {
         drop('echo of his own voice')
         return
       }
@@ -564,10 +573,11 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
         drop('self-guarded first-syllable segment')
         return
       }
-      if (ms > 0 && ms < 320) {
+      if (ms > 0 && ms < 180) {
         drop(`too short (${Math.round(ms)}ms)`)
         return
       }
+      if (pendingAudio.length >= 6) pendingAudio.shift()
       pendingAudio.push(blob)
       void drain()
     },
@@ -590,18 +600,20 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
   })
   diag.running = vad.live()
 
-  // Raise the trigger bar exactly while he speaks. The mode is polled rather
-  // than pushed because nothing in the app pushes phase changes here, and a
-  // 200ms lag on the echo gate is imperceptible.
-  const guardPoll = setInterval(() => {
+  const syncGuard = () => {
     const mode = h.mode()
-    vad?.setGuard(mode === 'guard')
+    vad?.setGuard(mode === 'guard' || Boolean(speakingNow()))
     // He has stood down — by Escape, by the idle timeout, or by dropping back
     // to the wake word. Anything half-said belonged to a conversation that is
     // over, and letting the hold expire later would open the next one with a
     // fragment of the last.
     if ((mode === 'wake' || mode === 'deaf') && assemble.held()) assemble.cancel()
-  }, 200)
+  }
+
+  // Keep guard tightly in sync with both phase and live playback (50ms poll
+  // plus synchronous syncGuard() calls on phase transitions).
+  const guardPoll = setInterval(syncGuard, 50)
+  syncGuard()
 
   return {
     stop: () => {
@@ -611,6 +623,7 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
       diag.running = false
     },
     live: () => vad?.live() ?? false,
+    syncGuard,
   }
 }
 
@@ -680,7 +693,7 @@ function startBrowserVoice(h: VoiceHandlers): Voice {
     const mode = h.mode()
     reset()
     if (!text || mode === 'deaf') return
-    if (isEcho(text, speakingNow())) {
+    if (isEcho(text, speakingNow(), mode)) {
       drop('echo of his own voice')
       return
     }
@@ -729,7 +742,7 @@ function startBrowserVoice(h: VoiceHandlers): Voice {
     }
     const heard = `${settled}${fresh} ${interim}`.replace(/\s+/g, ' ').trim()
     if (!heard) return
-    if (isEcho(`${fresh} ${interim}`, speakingNow())) {
+    if (isEcho(`${fresh} ${interim}`, speakingNow(), mode)) {
       interim = ''
       return
     }

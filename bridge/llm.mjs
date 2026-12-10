@@ -36,6 +36,7 @@ export async function transcribeAudioWithGemini(audioBuffer, mimeType = 'audio/w
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
+    signal: AbortSignal.timeout(12_000),
     body: JSON.stringify({
       contents: [
         {
@@ -96,22 +97,44 @@ export function createGeminiSession({
   let activeController = null
 
   async function streamOnce(url, body, controller, onDelta) {
+    // Per-request / per-chunk idle watchdog so a stalled upstream never wedges
+    // the WebSocket turn queue forever.
+    const watchdog = new AbortController()
+    let timedOut = false
+    let timer = setTimeout(() => {
+      timedOut = true
+      watchdog.abort()
+    }, 25_000)
+    const bumpWatchdog = (ms = 20_000) => {
+      clearTimeout(timer)
+      timer = setTimeout(() => {
+        timedOut = true
+        watchdog.abort()
+      }, ms)
+    }
+    const signal = AbortSignal.any([controller.signal, watchdog.signal])
+
     let res
     try {
       res = await fetch(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        signal: controller.signal,
+        signal,
         body: JSON.stringify(body),
       })
     } catch (err) {
+      clearTimeout(timer)
       if (controller.signal.aborted) {
         return { text: '', modelParts: [], functionCalls: [], interrupted: true }
+      }
+      if (timedOut) {
+        throw new Error('Gemini API timed out waiting for a response.')
       }
       throw new Error(`Could not reach Gemini API: ${err?.message ?? err}`)
     }
 
     if (!res.ok) {
+      clearTimeout(timer)
       let detail = `HTTP ${res.status}`
       try {
         const j = await res.json()
@@ -127,8 +150,11 @@ export function createGeminiSession({
       if (res.status === 429) {
         throw new Error(`Gemini free-tier rate limit hit: ${detail}`)
       }
-      if (res.status === 400 || res.status === 401 || res.status === 403) {
+      if (res.status === 401 || res.status === 403) {
         throw new Error(`Gemini API key rejected: ${detail}`)
+      }
+      if (res.status === 400) {
+        throw new Error(`Gemini request rejected (400): ${detail}`)
       }
       throw new Error(`Gemini API error (${res.status}): ${detail}`)
     }
@@ -139,45 +165,56 @@ export function createGeminiSession({
     const functionCalls = []
     const decoder = new TextDecoder()
 
+    const processLine = (line) => {
+      if (!line.startsWith('data:')) return
+      const payload = line.slice(5).trim()
+      if (!payload || payload === '[DONE]') return
+      let data
+      try {
+        data = JSON.parse(payload)
+      } catch {
+        return
+      }
+      const parts = data?.candidates?.[0]?.content?.parts
+      if (!Array.isArray(parts)) return
+      for (const part of parts) {
+        if (part?.thought) continue
+        if (part?.functionCall && typeof part.functionCall.name === 'string') {
+          // Preserve the exact part (including any thoughtSignature required by Gemini 2.5/3.x).
+          modelParts.push(part)
+          functionCalls.push(part.functionCall)
+          continue
+        }
+        if (typeof part?.text === 'string' && part.text) {
+          text += part.text
+          modelParts.push({ text: part.text })
+          onDelta(part.text)
+        }
+      }
+    }
+
     try {
       for await (const rawChunk of res.body) {
+        bumpWatchdog()
         buffer += decoder.decode(rawChunk, { stream: true })
         const lines = buffer.split(/\r?\n/)
         buffer = lines.pop() ?? ''
-
-        for (const line of lines) {
-          if (!line.startsWith('data:')) continue
-          const payload = line.slice(5).trim()
-          if (!payload || payload === '[DONE]') continue
-          let data
-          try {
-            data = JSON.parse(payload)
-          } catch {
-            continue
-          }
-          const parts = data?.candidates?.[0]?.content?.parts
-          if (!Array.isArray(parts)) continue
-          for (const part of parts) {
-            if (part?.thought) continue
-            if (part?.functionCall && typeof part.functionCall.name === 'string') {
-              // Preserve the exact part (including any thoughtSignature required by Gemini 2.5/3.x).
-              modelParts.push(part)
-              functionCalls.push(part.functionCall)
-              continue
-            }
-            if (typeof part?.text === 'string' && part.text) {
-              text += part.text
-              modelParts.push({ text: part.text })
-              onDelta(part.text)
-            }
-          }
-        }
+        for (const line of lines) processLine(line)
+      }
+      buffer += decoder.decode()
+      if (buffer.trim()) {
+        for (const line of buffer.split(/\r?\n/)) processLine(line)
       }
     } catch (err) {
       if (controller.signal.aborted) {
         return { text, modelParts, functionCalls, interrupted: true }
       }
+      if (timedOut) {
+        throw new Error('Gemini stream timed out mid-response.')
+      }
       throw new Error(`Gemini stream interrupted: ${err?.message ?? err}`)
+    } finally {
+      clearTimeout(timer)
     }
 
     return { text, modelParts, functionCalls, interrupted: false }
@@ -211,6 +248,7 @@ export function createGeminiSession({
 
       let fullText = ''
       let interrupted = false
+      const toolNotes = []
 
       try {
         for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
@@ -219,7 +257,8 @@ export function createGeminiSession({
             contents: turnContents,
             generationConfig: {
               temperature: 0.7,
-              maxOutputTokens: 512,
+              // Generous budget so Gemini 2.5/3.x thinking tokens never starve spoken text.
+              maxOutputTokens: 1536,
             },
           }
           if (tools.length > 0 && onToolCall) {
@@ -251,12 +290,23 @@ export function createGeminiSession({
             } catch (err) {
               out = { isError: true, text: err instanceof Error ? err.message : String(err) }
             }
+            // Accept both { text } and MCP-shaped { content: [{ type:'text', text }] }.
+            const resultText =
+              typeof out?.text === 'string'
+                ? out.text
+                : Array.isArray(out?.content)
+                  ? out.content
+                      .map((c) => (typeof c?.text === 'string' ? c.text : ''))
+                      .filter(Boolean)
+                      .join('\n')
+                  : String(out ?? '')
+            toolNotes.push(`${fc.name}(${JSON.stringify(fc.args ?? {})}) -> ${resultText.slice(0, 160)}`)
             responseParts.push({
               functionResponse: {
                 name: fc.name,
                 response: {
                   ok: !out?.isError,
-                  result: String(out?.text ?? ''),
+                  result: resultText,
                 },
               },
             })
@@ -268,9 +318,22 @@ export function createGeminiSession({
         if (activeController === controller) activeController = null
       }
 
+      if (!interrupted && !fullText.trim()) {
+        // Never leave Rika completely mute if thinking tokens or MAX_TOOL_ROUNDS
+        // ended a turn with zero spoken text.
+        const fallback = toolNotes.length
+          ? 'Done.'
+          : "I didn't get a response back. Want me to try again?"
+        fullText = fallback
+        onDelta(fallback)
+      }
+
       if (!interrupted && fullText.trim()) {
         history.push({ role: 'user', parts: [{ text: userText }] })
-        history.push({ role: 'model', parts: [{ text: fullText }] })
+        const modelSummary = toolNotes.length
+          ? `[Tools used: ${toolNotes.join('; ')}]\n${fullText}`
+          : fullText
+        history.push({ role: 'model', parts: [{ text: modelSummary }] })
         // Keep last 40 messages (20 exchanges) so context stays fast.
         if (history.length > 40) history.splice(0, history.length - 40)
       }

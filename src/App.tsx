@@ -5,7 +5,7 @@ import { Boot } from './ui/Boot'
 import { Ignition } from './ui/Ignition'
 import { Diagnostics } from './ui/Diagnostics'
 import { useStore } from './store'
-import { startVoice, type Voice, type VoiceMode } from './lib/voice'
+import { startVoice, diag as voiceDiag, type Voice, type VoiceMode } from './lib/voice'
 import { createSpeaker, cycleVoice, currentVoiceName, playInterruptibleClip } from './lib/tts'
 import * as sfx from './lib/sfx'
 import * as music from './lib/music'
@@ -90,6 +90,7 @@ export default function App() {
    */
   const turn = useRef(0)
   const booting = useRef(false)
+  const autoBooted = useRef(false)
   const seriousMode = useRef(false)
   const stopFillersRef = useRef<(() => void) | null>(null)
   const idleTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -329,6 +330,7 @@ export default function App() {
     }
 
     store.getState().setPhase('waking')
+    silence()
 
     // Answer to his name. Deliberately NOT awaited any more: the microphone is
     // already open and the echo filter knows his voice, so the user can talk
@@ -365,6 +367,10 @@ export default function App() {
       music.duck(false)
     }
     store.getState().setPhase('listening')
+    // Always re-arm the idle timer: if a loud echo triggered onSpeechStart and
+    // is later dropped by isEcho(), Rika must fall back to dormant instead of
+    // staying wedged in 'listening' forever.
+    idleTimer.current = setTimeout(goDormant, AWAIT_SPEECH_MS)
   }
 
   const onUtterance = (text: string) => {
@@ -544,6 +550,22 @@ export default function App() {
         store
           .getState()
           .setError('Bridge reconnected. The previous conversation was not kept.')
+        // Re-probe bridge speech capabilities on reconnect so a slow boot
+        // never permanently traps the app on the broken Electron Web Speech API.
+        void probeCapabilities().then(async (c) => {
+          store.getState().setVoice(currentVoiceName())
+          if (c.stt && voiceDiag.engine === 'browser' && voice.current) {
+            voice.current.stop()
+            voice.current = await startVoice({
+              mode,
+              onWake,
+              onSpeechStart,
+              onPartial,
+              onUtterance,
+              onError: onVoiceError,
+            })
+          }
+        })
       }
     })
     const warming = warm().catch((err: Error) => s.setError(err.message))
@@ -606,22 +628,31 @@ export default function App() {
       onError: onVoiceError,
     })
 
-    store.getState().setPhase('dormant')
-
-    // Speak Rika's boot intro and show it in the terminal chat log.
+    // Speak Rika's boot intro while still in 'boot' (deaf) mode so she never
+    // wakes herself up on her own greeting. Cap wait at 5s so a slow TTS never
+    // blocks readiness.
     const introLine = bootIntro()
     store.getState().pushTurn({ id: newId(), role: 'jarvis', text: introLine })
     const intro = createSpeaker()
     speaker.current = intro
     intro.say(introLine)
-    void intro.end().finally(() => {
+    await Promise.race([
+      intro.end(),
+      new Promise<void>((r) => setTimeout(r, 5000)),
+    ]).finally(() => {
       if (speaker.current === intro) speaker.current = null
       const d = (window as unknown as Record<string, unknown>).__tts
       console.log('[jarvis] intro tts →', JSON.stringify(d))
     })
+
+    store.getState().setPhase('dormant')
   }
 
   // -- desktop auto-boot & terminal IPC -------------------------------------
+
+  useEffect(() => {
+    voice.current?.syncGuard?.()
+  }, [phase])
 
   useEffect(() => {
     const desktop = (
@@ -638,10 +669,20 @@ export default function App() {
       if (store.getState().phase !== 'offline') goDormant()
     })
 
-    if (desktop && phase === 'offline') {
+    if (desktop && !autoBooted.current && store.getState().phase === 'offline') {
+      autoBooted.current = true
       void powerOn()
     }
 
+    return () => {
+      offSend?.()
+      offStop?.()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  useEffect(() => {
+    const desktop = (window as unknown as { jarvisDesktop?: unknown }).jarvisDesktop
     let clapLive: { stop: () => void } | null = null
     let clapGone = false
     if (!desktop && phase === 'offline') {
@@ -652,12 +693,9 @@ export default function App() {
         else clapLive = l
       })
     }
-
     return () => {
       clapGone = true
       clapLive?.stop()
-      offSend?.()
-      offStop?.()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase])
