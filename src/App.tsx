@@ -6,7 +6,7 @@ import { Ignition } from './ui/Ignition'
 import { Diagnostics } from './ui/Diagnostics'
 import { useStore } from './store'
 import { startVoice, type Voice, type VoiceMode } from './lib/voice'
-import { createSpeaker, cycleVoice, currentVoiceName } from './lib/tts'
+import { createSpeaker, cycleVoice, currentVoiceName, playInterruptibleClip } from './lib/tts'
 import * as sfx from './lib/sfx'
 import * as music from './lib/music'
 import * as hands from './lib/hands'
@@ -14,7 +14,14 @@ import { listenForClap } from './lib/clap'
 import * as camera from './lib/camera'
 import * as kokoro from './lib/kokoro'
 import { TTS_ENGINE } from './config'
-import { forTool, attention } from './lib/fillers'
+import {
+  attention,
+  bootIntro,
+  createFillerSession,
+  detectSeriousModeToggle,
+  fillerClipUrl,
+  soundsStressed,
+} from './lib/fillers'
 import {
   ask,
   warm,
@@ -62,11 +69,11 @@ const newId = () =>
   `id${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`
 
 /** The same mishearings voice.ts accepts for the wake word — otherwise a turn
- *  that woke him as "travis" gets that word sent on to the model as a question. */
-const NAME = '(?:jarvis|jarvys|jervis|travis|jarviss|java\'s|jarv)'
-/** A bare vocative — "Jarvis", "hey jarvis" — with nothing asked. */
+ *  that woke her as "rica" gets that word sent on to the model as a question. */
+const NAME = "(?:rika|rica|reeka|reka|ricka|riqa|reeqa|rhea|riya|rina|rika's)"
+/** A bare vocative — "Rika", "hey rika" — with nothing asked. */
 const BARE_NAME = new RegExp(`^(?:hey|hi|ok|okay|yo)?\\s*${NAME}[\\s,.!?]*$`, 'i')
-/** A leading vocative on a real command: "Jarvis, what's the weather". */
+/** A leading vocative on a real command: "Rika, what's the weather". */
 const LEADING_NAME = new RegExp(`^(?:hey|hi|ok|okay|yo)?\\s*${NAME}\\b[\\s,.:!?-]*`, 'i')
 
 export default function App() {
@@ -83,6 +90,8 @@ export default function App() {
    */
   const turn = useRef(0)
   const booting = useRef(false)
+  const seriousMode = useRef(false)
+  const stopFillersRef = useRef<(() => void) | null>(null)
   const idleTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const voicePoll = useRef<ReturnType<typeof setInterval> | null>(null)
 
@@ -93,7 +102,13 @@ export default function App() {
     idleTimer.current = null
   }
 
+  const stopFillers = () => {
+    stopFillersRef.current?.()
+    stopFillersRef.current = null
+  }
+
   const silence = () => {
+    stopFillers()
     speaker.current?.cancel()
     speaker.current = null
   }
@@ -129,6 +144,7 @@ export default function App() {
 
     clearIdle()
     const s = store.getState()
+    s.setError(null)
     // Last turn's panels and blades go now, before the new answer starts
     // putting its own up. Anything the model marked sticky survives.
     s.clearPanels()
@@ -144,7 +160,51 @@ export default function App() {
 
     const turnId = newId()
     let started = false
-    let filled = false
+
+    // Serious mode persists when explicitly toggled, or activates for one turn if stressed.
+    const modeToggle = detectSeriousModeToggle(said)
+    if (modeToggle !== null) seriousMode.current = modeToggle
+    const calmTurn = seriousMode.current || soundsStressed(said)
+
+    // Staged filler runner: never silent for more than ~3s, soft thinking bed
+    // between lines, cuts off immediately when the real answer or an error lands.
+    const fillerSession = createFillerSession(calmTurn)
+    const turnStartedAt = Date.now()
+    let activeToolName: string | null = null
+    let fillersPlayed = 0
+    let fillerStopped = false
+    let fillerTimer: ReturnType<typeof setTimeout> | null = null
+    let activeClip: { done: Promise<void>; stop: () => void } | null = null
+
+    const haltFillers = () => {
+      if (fillerStopped) return
+      fillerStopped = true
+      if (fillerTimer) clearTimeout(fillerTimer)
+      fillerTimer = null
+      activeClip?.stop()
+      activeClip = null
+      sfx.stopThinkingBed()
+    }
+    stopFillersRef.current = haltFillers
+
+    const playNextFiller = () => {
+      if (fillerStopped || started || stale()) return
+      const line = fillerSession.next(Date.now() - turnStartedAt, activeToolName)
+      if (!line) return
+      fillersPlayed++
+      if (fillersPlayed === 1) sfx.startThinkingBed()
+      activeClip = playInterruptibleClip(fillerClipUrl(line), line.text)
+      void activeClip.done.then(() => {
+        activeClip = null
+        if (fillerStopped || started || stale()) return
+        // Keep gaps under 3 seconds while the soft thinking hum fills the beat.
+        fillerTimer = setTimeout(playNextFiller, 2800)
+      })
+    }
+
+    // Start the first Stage 1 line after 900ms (fast answers bypass it cleanly;
+    // any real wait never sits silent for 3 seconds).
+    fillerTimer = setTimeout(playNextFiller, 900)
 
     try {
       const { text } = await ask(said, history.current, {
@@ -152,18 +212,28 @@ export default function App() {
           if (stale()) return
           if (!started) {
             started = true
+            const waitedMs = Date.now() - turnStartedAt
+            // Immediately cut any playing filler clip & thinking hum.
+            haltFillers()
             store.getState().setPhase('speaking')
             // The answer arriving is what ends the tool phase — a timer would
             // clear the readout while a slow tool was still running.
             store.getState().setActiveTool(null)
             music.working(false)
             store.getState().pushTurn({ id: turnId, role: 'jarvis', text: '' })
+            // After a noticeable wait (not serious mode), drop a quick Stage 5 wrap-up
+            // clip right ahead of the answer.
+            if (waitedMs >= 3500 && fillersPlayed > 0) {
+              const wrap = fillerSession.wrapUp()
+              if (wrap) spk.sayClip(fillerClipUrl(wrap), wrap.text)
+            }
           }
           store.getState().appendToLastTurn(delta)
           spk.push(delta)
         },
         onTool: (name) => {
           if (stale()) return
+          activeToolName = name
           // Only claim the tooling phase while he has nothing to say yet.
           // Setting it unconditionally pinned the machine in 'tooling' for the
           // rest of any answer that called a tool after it started talking,
@@ -172,17 +242,17 @@ export default function App() {
           store.getState().setActiveTool(name)
           sfx.play('tool')
           music.working(true)
-          // Say something the moment work starts — a tool can take ten seconds
-          // and silence that long reads as a crash. Once per turn only; a
-          // chain of five tools shouldn't produce five apologies.
-          if (!filled && !started) {
-            filled = true
-            spk.say(forTool(name))
+          // Fire the first filler immediately if a tool starts before the 900ms timer.
+          if (!started && fillersPlayed === 0 && !fillerStopped) {
+            if (fillerTimer) clearTimeout(fillerTimer)
+            fillerTimer = null
+            playNextFiller()
           }
         },
       })
 
       if (stale()) return
+      haltFillers()
 
       // The bridge keeps conversation state in its own session, so history is
       // only threaded through on the direct path.
@@ -199,12 +269,20 @@ export default function App() {
       sfx.play('done')
     } catch (err) {
       if (stale()) return
+      haltFillers()
       console.error(err)
       sfx.play('error')
       store
         .getState()
         .setError(err instanceof Error ? err.message : 'Something went wrong.')
+      // Speak a plain failure line immediately instead of leaving silence.
+      if (!started) {
+        spk.say('That failed. Want me to try again?')
+        await spk.end()
+      }
     } finally {
+      haltFillers()
+      if (stopFillersRef.current === haltFillers) stopFillersRef.current = null
       if (!stale()) {
         speaker.current = null
         sfx.duck(false)
@@ -293,8 +371,8 @@ export default function App() {
     const phase = store.getState().phase
     if (phase === 'offline' || phase === 'boot' || phase === 'dormant') return
 
-    // People keep using his name as a vocative once they're already talking to
-    // him. Strip it rather than sending "jarvis" to the model as a question.
+    // People keep using her name as a vocative once they're already talking to
+    // her. Strip it rather than sending "rika" to the model as a question.
     if (BARE_NAME.test(text)) {
       listen(AWAIT_SPEECH_MS)
       return
@@ -314,6 +392,18 @@ export default function App() {
 
   const onVoiceError = (message: string) => {
     store.getState().setError(message)
+  }
+
+  const onTextSubmit = (raw: string) => {
+    const said = raw.trim()
+    if (!said) return
+    const phase = store.getState().phase
+    if (phase === 'offline' || phase === 'boot') return
+    if (phase === 'thinking' || phase === 'tooling' || phase === 'speaking') {
+      silence()
+      interrupt()
+    }
+    void respond(said)
   }
 
   // -- power on -------------------------------------------------------------
@@ -353,11 +443,6 @@ export default function App() {
     // AudioContext or speech synthesis without a user gesture.
     await sfx.unlockAudio()
     sfx.play('boot')
-    // The score. Must be started from inside this click handler for the same
-    // reason as the rest of the audio.
-    music.enable()
-    music.playBoot()
-    music.startAmbient()
 
     s.setPhase('boot')
 
@@ -487,11 +572,8 @@ export default function App() {
       }, 200)
     }
 
-    // Long enough for the four-beat start-up sequence in Boot.tsx to play —
-    // status bar, rings, suit schematic, reactor power-up — before the live
-    // interface takes over. Kept a touch under the boot cue so the music is
-    // still rising as the reactor lands.
-    await new Promise((r) => setTimeout(r, 9200)) // boot sequence
+    // Short beat for the boot chime to land before Rika speaks her intro.
+    await new Promise((r) => setTimeout(r, 1200))
     await warming
     store.getState().setConnected(connectedLabels())
 
@@ -509,10 +591,8 @@ export default function App() {
     }
 
     // Ask the bridge which speech engines exist before the loop starts, so the
-    // first turn already uses ElevenLabs when a key is present and the browser
-    // fallback when it is not — no flag, no reload. The HUD label is set only
-    // after this resolves, or it always reports the browser fallback voice
-    // even when ElevenLabs is the one actually about to speak.
+    // first turn uses /stt when a key is present and the browser fallback when
+    // it is not — no flag, no reload.
     await probeCapabilities()
     store.getState().setVoice(currentVoiceName())
 
@@ -527,49 +607,57 @@ export default function App() {
     })
 
     store.getState().setPhase('dormant')
+
+    // Speak Rika's boot intro and show it in the terminal chat log.
+    const introLine = bootIntro()
+    store.getState().pushTurn({ id: newId(), role: 'jarvis', text: introLine })
+    const intro = createSpeaker()
+    speaker.current = intro
+    intro.say(introLine)
+    void intro.end().finally(() => {
+      if (speaker.current === intro) speaker.current = null
+      const d = (window as unknown as Record<string, unknown>).__tts
+      console.log('[jarvis] intro tts →', JSON.stringify(d))
+    })
   }
 
-  // -- clap to start --------------------------------------------------------
+  // -- desktop auto-boot & terminal IPC -------------------------------------
 
-  /**
-   * A clap brings him up, as an alternative to the button.
-   *
-   * Only while the ignition screen is showing, and torn down the moment he
-   * boots — the microphone is about to belong to the voice loop, and two
-   * analysers arguing over the same stream is how you get an assistant that
-   * hears half of what you say.
-   *
-   * Deliberately silent about failure. If the microphone is refused, or has not
-   * been granted yet, the button is still right there; announcing an error
-   * about a feature nobody asked for would be worse than quietly doing without.
-   */
   useEffect(() => {
-    if (phase !== 'offline') return
-    /**
-     * Under the desktop shell there is nobody to press the button.
-     *
-     * The window starts hidden and listens — that is the whole point of it —
-     * so waiting for a click or a clap would leave it sitting offline and deaf
-     * behind the tray icon. The shell loads the page from its own origin, has
-     * already granted the microphone, and starts Chromium with the autoplay
-     * gesture requirement lifted, so the two things the ignition exists to
-     * obtain are both in hand before the page opens.
-     */
-    if ((window as unknown as { jarvisDesktop?: unknown }).jarvisDesktop) {
-      void powerOn()
-      return
-    }
-    let live: { stop: () => void } | null = null
-    let gone = false
-    void listenForClap(() => {
-      if (!gone) void powerOn()
-    }).then((l) => {
-      if (gone) l.stop()
-      else live = l
+    const desktop = (
+      window as unknown as {
+        jarvisDesktop?: {
+          onTerminalSend?: (cb: (text: string) => void) => () => void
+          onTerminalStop?: (cb: () => void) => () => void
+        }
+      }
+    ).jarvisDesktop
+
+    const offSend = desktop?.onTerminalSend?.((text) => onTextSubmit(text))
+    const offStop = desktop?.onTerminalStop?.(() => {
+      if (store.getState().phase !== 'offline') goDormant()
     })
+
+    if (desktop && phase === 'offline') {
+      void powerOn()
+    }
+
+    let clapLive: { stop: () => void } | null = null
+    let clapGone = false
+    if (!desktop && phase === 'offline') {
+      void listenForClap(() => {
+        if (!clapGone) void powerOn()
+      }).then((l) => {
+        if (clapGone) l.stop()
+        else clapLive = l
+      })
+    }
+
     return () => {
-      gone = true
-      live?.stop()
+      clapGone = true
+      clapLive?.stop()
+      offSend?.()
+      offStop?.()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase])
@@ -612,7 +700,7 @@ export default function App() {
         silence()
         const demo = createSpeaker()
         speaker.current = demo
-        demo.say(`Voice set to ${name.replace(/\(.*?\)/g, '').trim()}. At your service, sir.`)
+        demo.say(`Voice set to ${name.replace(/\(.*?\)/g, '').trim()}. Rika here.`)
         void demo.end()
         return
       }
@@ -654,7 +742,7 @@ export default function App() {
         silence()
         const t = createSpeaker()
         speaker.current = t
-        t.say('Audio test. If you can hear this, speech output is working, sir.')
+        t.say("Audio test. If you can hear this, Rika's voice is working.")
         void t.end().then(() => {
           const d = (window as unknown as Record<string, Record<string, unknown>>).__tts
           console.info('[jarvis] audio test →', d)

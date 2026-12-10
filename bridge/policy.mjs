@@ -28,6 +28,9 @@ import { isIP } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, relative, resolve as resolvePath, sep } from 'node:path'
 import { blockedAddress, vetTarget } from './net.mjs'
+import { SYSTEM_READ_TOOLS, SYSTEM_WRITE_TOOLS } from './system.mjs'
+import { FRICTION_READ_TOOLS, FRICTION_WRITE_TOOLS } from './friction.mjs'
+import { EMAIL_READ_TOOLS, EMAIL_WRITE_TOOLS } from './email.mjs'
 
 /**
  * Both spellings of every renamed built-in are listed on purpose. The SDK
@@ -169,6 +172,35 @@ export function decideTool(name, allowWrites = false) {
     // would otherwise read `open_app` as a write. Typing, clicking and sending
     // inside an app stay behind the usual gates.
     if (server === 'jarvis_apps') return true
+
+    // Core Windows system controls: routine hardware/media/telemetry/lock
+    // actions run freely (Tier A), while disruptive power actions and killing
+    // processes stay behind allowWrites + spoken confirmation (Tier B).
+    if (server === 'jarvis_system') {
+      const tool = mcpToolOf(name)
+      if (SYSTEM_READ_TOOLS.has(tool)) return true
+      if (SYSTEM_WRITE_TOOLS.has(tool)) return allowWrites
+      return allowWrites
+    }
+
+    // Tier 1 everyday friction killers: clipboard reads/history, file search,
+    // Chrome profile switching, and routine execution run freely; file moves,
+    // renames, note/clipboard writes, and routine edits respect allowWrites.
+    if (server === 'jarvis_friction') {
+      const tool = mcpToolOf(name)
+      if (FRICTION_READ_TOOLS.has(tool)) return true
+      if (FRICTION_WRITE_TOOLS.has(tool)) return allowWrites
+      return allowWrites
+    }
+
+    // Tier 2 Email (IMAP/SMTP): reading, searching, and summarizing run freely;
+    // drafting, sending, and managing flags/folders respect allowWrites.
+    if (server === 'jarvis_email') {
+      const tool = mcpToolOf(name)
+      if (EMAIL_READ_TOOLS.has(tool)) return true
+      if (EMAIL_WRITE_TOOLS.has(tool)) return allowWrites
+      return allowWrites
+    }
 
     const tool = mcpToolOf(name)
     if (EFFECTFUL_VERB.test(tool) && !VETO_EXEMPT.has(`${server}__${tool}`)) {

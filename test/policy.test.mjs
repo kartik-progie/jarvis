@@ -19,6 +19,13 @@ test('decideTool keeps its existing verdicts', () => {
   assert.equal(decideTool('mcp__someserver__install_apk'), false)
   assert.equal(decideTool('mcp__higgsfield__generate_image'), true)
   assert.equal(decideTool('mcp__elevenlabs__make_outbound_call'), false)
+  assert.equal(decideTool('mcp__jarvis_system__system_volume'), true)
+  assert.equal(decideTool('mcp__jarvis_system__system_telemetry'), true)
+  assert.equal(decideTool('mcp__jarvis_system__system_session'), true)
+  assert.equal(decideTool('mcp__jarvis_system__system_power'), false)
+  assert.equal(decideTool('mcp__jarvis_system__system_power', true), true)
+  assert.equal(decideTool('mcp__jarvis_system__system_kill_process'), false)
+  assert.equal(decideTool('mcp__jarvis_system__system_kill_process', true), true)
   assert.equal(decideTool('SomeFutureBuiltin'), false)
 })
 

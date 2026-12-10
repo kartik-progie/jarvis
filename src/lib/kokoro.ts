@@ -42,7 +42,20 @@ export let lastError = ''
  * closest to a measured RP baritone; Fable is warmer, Lewis lower, Daniel
  * brighter.
  */
-export const VOICES = ['bm_george', 'bm_fable', 'bm_lewis', 'bm_daniel'] as const
+export const VOICES = [
+  'af_bella',
+  'af_heart',
+  'af_sarah',
+  'af_nova',
+  'bf_emma',
+  'bf_isabella',
+  'bf_alice',
+  'bf_lily',
+  'bm_george',
+  'bm_fable',
+  'bm_lewis',
+  'bm_daniel',
+] as const
 
 /**
  * A voice id the model doesn't carry throws inside generate(), once per

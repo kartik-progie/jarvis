@@ -18,8 +18,9 @@
     "bridge": "node bridge/server.mjs",
     "bridge:writes": "node bridge/server.mjs --writes",
     "setup": "node scripts/setup.mjs",
-    "desktop": "electron desktop/main.mjs",
-    "desktop:hidden": "electron desktop/main.mjs --hidden"
+    "desktop": "node scripts/desktop.mjs",
+    "desktop:hidden": "node scripts/desktop.mjs --hidden",
+    "fillers:generate": "node scripts/generate-fillers.mjs"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.220",
@@ -33,6 +34,7 @@
     "dompurify": "^3.4.12",
     "framer-motion": "^12.43.0",
     "kokoro-js": "^1.2.1",
+    "msedge-tts": "^2.1.1",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
     "three": "^0.185.1",

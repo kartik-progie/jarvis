@@ -33,6 +33,9 @@ type Speaker = {
   /** Speak a phrase ahead of anything still queued. Used for filler like
    *  "Working on it, sir" while a tool runs. */
   say: (text: string) => void
+  /** Play a pre-generated local audio clip ahead of anything queued, falling
+   *  back to live TTS if the clip is missing. */
+  sayClip: (url: string, text: string) => void
   /** No more text coming — flush the remainder and resolve when audio ends. */
   end: () => Promise<void>
   /** Cut it off mid-sentence (barge-in). Always settles `end()`. */
@@ -51,7 +54,7 @@ let recentUntil = 0
 
 /** Recognition lags the speakers by a few hundred milliseconds, so a sentence
  *  keeps arriving at the microphone well after it has finished playing. */
-const ECHO_TAIL_MS = 1800
+const ECHO_TAIL_MS = 4500
 
 /**
  * Why you cannot hear him.
@@ -177,27 +180,26 @@ function score(v: SpeechSynthesisVoice): number {
   const n = v.name.toLowerCase()
   let s = 0
 
-  // The macOS British male, and the closest thing to the character available
-  // without leaving the machine.
-  if (n.startsWith('daniel')) s += 100
-  else if (n.includes('google uk english male')) s += 85
-  else if (/\b(oliver|arthur|jamie|malcolm)\b/.test(n)) s += 80
-  // Newer macOS en-GB male voices — casual, but serviceable.
-  else if (/\b(reed|rocko|eddy)\b/.test(n)) s += 40
+  // Prefer Indian English female voices first, then clear female English voices.
+  if (/\b(neerja|heera|kavya|ananya|aashi)\b/.test(n)) s += 110
+  else if (n.includes('google uk english female') || n.includes('aria') || n.includes('jenny')) s += 90
+  else if (/\b(zira|samantha|kate|serena|fiona|moira|karen|tessa|zoe|allison|ava|susan)\b/.test(n)) s += 80
 
   // Higher-quality variants of whatever matched above.
-  if (n.includes('premium')) s += 30
+  if (n.includes('natural') || n.includes('neural')) s += 35
+  else if (n.includes('premium')) s += 30
   else if (n.includes('enhanced')) s += 20
 
-  if (/en[-_]gb/i.test(v.lang)) s += 25
+  if (/en[-_]in/i.test(v.lang)) s += 30
+  else if (/en[-_]gb/i.test(v.lang)) s += 15
   else if (/^en/i.test(v.lang)) s += 5
 
-  // Voices that clearly aren't a butler.
+  // Novelty voices.
   if (/grandma|grandpa|bubbles|jester|bells|boing|whisper|zarvox|superstar|trinoids|wobble|bahh|organ|cellos|bad news|good news/.test(n)) {
     s -= 200
   }
-  // Female-presenting names across the English sets.
-  if (/\b(flo|sandy|shelley|kate|serena|fiona|moira|karen|tessa|samantha|zoe|allison|ava|susan)\b/.test(n)) {
+  // Male-presenting names across the English sets.
+  if (/\b(david|daniel|mark|george|oliver|arthur|jamie|malcolm|reed|rocko|eddy|ravi|prabhat)\b/.test(n)) {
     s -= 60
   }
 
@@ -244,9 +246,9 @@ function pickVoice(): SpeechSynthesisVoice | null {
  *  always naming a speechSynthesis voice that a cloud or neural engine has
  *  quietly replaced. */
 export function currentVoiceName(): string {
-  if (USE_ELEVENLABS || caps().tts) return 'ElevenLabs'
+  if (USE_ELEVENLABS || caps().tts) return 'Rika Neural'
   if (TTS_ENGINE === 'kokoro' && !kokoro.isUnavailable()) {
-    return KOKORO_VOICE.replace(/^bm_/, '')
+    return KOKORO_VOICE.replace(/^[ab][fm]_/, '')
   }
   return pickVoice()?.name ?? 'default'
 }
@@ -331,6 +333,8 @@ function shape(text: string): string {
 
 type Item = {
   text: string
+  /** Optional pre-generated static clip URL (0ms start, no TTS round-trip). */
+  clipUrl?: string
   /** Generation starts one sentence ahead, not all at once. */
   audio?: Promise<string | null> | null
 }
@@ -397,7 +401,12 @@ export function createSpeaker(): Speaker {
 
   /** Start generating an item's audio if it hasn't begun. */
   const prime = (item: Item | undefined) => {
-    if (item && item.audio === undefined) item.audio = synthesise(item.text)
+    if (!item || item.audio !== undefined) return
+    if (item.clipUrl) {
+      item.audio = Promise.resolve(item.clipUrl)
+      return
+    }
+    item.audio = synthesise(item.text)
   }
 
   async function pump(): Promise<void> {
@@ -431,8 +440,18 @@ export function createSpeaker(): Speaker {
       if (cancelled) return
       // A failed generation is not a failed turn — drop to the system voice.
       if (url) {
-        await playUrl(url, item.text)
-        return
+        const played = await playUrl(url, item.text)
+        if (played || cancelled) return
+        // Static clip missing or unreadable — fall back to live TTS cleanly.
+        if (item.clipUrl) {
+          const fallback = await synthesise(item.text)
+          if (fallback && !cancelled) {
+            await playUrl(fallback, item.text)
+            return
+          }
+        } else {
+          return
+        }
       }
 
       const spoke = await speakNative(item.text)
@@ -582,7 +601,7 @@ export function createSpeaker(): Speaker {
     })
 
   const playUrl = (url: string, text: string) =>
-    new Promise<void>((resolve) => {
+    new Promise<boolean>((resolve) => {
       const audio = new Audio(url)
       currentAudio = audio
       // The generated path is an engine speaking just as much as the OS voice
@@ -621,39 +640,41 @@ export function createSpeaker(): Speaker {
       tick()
 
       let done = false
-      const finish = () => {
+      let startedPlaying = false
+      const finish = (ok: boolean) => {
         if (done) return
         done = true
         cancelAnimationFrame(raf)
         outLevel = 0.12
-        URL.revokeObjectURL(url)
+        if (url.startsWith('blob:')) URL.revokeObjectURL(url)
         if (currentAudio === audio) currentAudio = null
-        resolve()
+        resolve(ok)
       }
       // Sound is genuinely coming out. This is the cloud/neural counterpart of
       // SpeechSynthesisUtterance.onstart, and it is what makes the diagnostics
       // verdict — and the T self-test — tell the truth on the premium path.
       audio.onplaying = () => {
+        startedPlaying = true
         diag.started++
         diag.lastError = ''
       }
-      audio.onended = finish
+      audio.onended = () => finish(true)
       audio.onerror = () => {
         // A decode or network failure on a blob we already hold is rare, but
         // silent when it happens: the sentence simply never plays and the queue
         // moves on. Count it rather than letting it look like nothing was said.
         diag.failures++
         diag.lastError = 'audio-element'
-        finish()
+        finish(false)
       }
       // The one that matters for barge-in: cancel() pauses the element, and a
       // paused element never fires `ended`. Without this the promise never
       // settles and every await behind it hangs for the life of the page.
-      audio.onpause = finish
+      audio.onpause = () => finish(startedPlaying)
       void audio.play().catch((err) => {
         diag.failures++
         diag.lastError = String((err as Error)?.name ?? 'play-rejected')
-        finish()
+        finish(false)
       })
     })
 
@@ -661,23 +682,32 @@ export function createSpeaker(): Speaker {
     say(text) {
       enqueue(text, true)
     },
+    sayClip(url, text) {
+      if (cancelled) return
+      const clean = shape(text)
+      if (!clean) return
+      queue.unshift({ text: clean, clipUrl: url })
+      void pump()
+    },
     push(delta) {
       if (cancelled) return
       buffer += delta
 
-      // Drain every complete sentence sitting in the buffer.
+      // Only split at a sentence boundary once we have a meaningful chunk (~90
+      // chars). Splitting every 2-word sentence ("Ouch. Fair enough.") forces
+      // separate TTS round-trips and creates awkward ~1s gaps after full stops.
+      const MIN_CHUNK = 90
       for (;;) {
-        const m = SENTENCE_END.exec(buffer)
+        if (buffer.length < MIN_CHUNK) break
+        const tail = buffer.slice(MIN_CHUNK)
+        const m = SENTENCE_END.exec(tail)
         if (!m) break
-        const cut = m.index + m[0].length
+        const cut = MIN_CHUNK + m.index + m[0].length
         const candidate = buffer.slice(0, cut)
-        // "Mr. Stark" is not two sentences. Leave the text in the buffer and
-        // wait for a boundary that actually ends something.
         if (ABBREVIATION.test(candidate.trimEnd())) {
           const rest = buffer.slice(cut)
-          if (!SENTENCE_END.test(rest)) break
-          // Re-scan from after this false boundary by folding it forward.
-          const next = SENTENCE_END.exec(rest)!
+          const next = SENTENCE_END.exec(rest)
+          if (!next) break
           const wider = cut + next.index + next[0].length
           enqueue(buffer.slice(0, wider))
           buffer = buffer.slice(wider)
@@ -781,4 +811,95 @@ async function fetchCloudAudio(text: string): Promise<string | null> {
   }
 
   return null
+}
+
+/**
+ * Play a single pre-generated filler clip (with instant stop/interrupt support)
+ * independent of the main answer speaker, so the moment the real answer arrives
+ * the filler cuts off immediately without touching the answer queue.
+ */
+export function playInterruptibleClip(
+  url: string,
+  fallbackText: string,
+): { done: Promise<void>; stop: () => void } {
+  let stopped = false
+  let el: HTMLAudioElement | null = null
+  let blobUrl: string | null = null
+  let settle!: () => void
+  const done = new Promise<void>((r) => {
+    settle = r
+  })
+
+  const cleanup = () => {
+    if (el) {
+      el.onended = null
+      el.onerror = null
+      el.onpause = null
+      try {
+        el.pause()
+      } catch {
+        /* ignore */
+      }
+      el = null
+    }
+    if (blobUrl) {
+      URL.revokeObjectURL(blobUrl)
+      blobUrl = null
+    }
+    if (speaking === fallbackText) setSpeaking('')
+    settle()
+  }
+
+  const startEl = (src: string, allowFallback: boolean) => {
+    if (stopped) {
+      cleanup()
+      return
+    }
+    setSpeaking(fallbackText)
+    const audio = new Audio(src)
+    el = audio
+    audio.onended = cleanup
+    audio.onpause = cleanup
+    audio.onerror = () => {
+      if (stopped || !allowFallback) {
+        cleanup()
+        return
+      }
+      el = null
+      void fetchCloudAudio(fallbackText).then((fetched) => {
+        if (stopped || !fetched) {
+          cleanup()
+          return
+        }
+        blobUrl = fetched
+        startEl(fetched, false)
+      })
+    }
+    void audio.play().catch(() => {
+      if (allowFallback && !stopped) {
+        el = null
+        void fetchCloudAudio(fallbackText).then((fetched) => {
+          if (stopped || !fetched) {
+            cleanup()
+            return
+          }
+          blobUrl = fetched
+          startEl(fetched, false)
+        })
+      } else {
+        cleanup()
+      }
+    })
+  }
+
+  startEl(url, true)
+
+  return {
+    done,
+    stop() {
+      if (stopped) return
+      stopped = true
+      cleanup()
+    },
+  }
 }

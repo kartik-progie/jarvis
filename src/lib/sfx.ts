@@ -19,6 +19,12 @@ let ctx: AudioContext | null = null
 let master: GainNode | null = null
 const samples = new Map<Cue, AudioBuffer>()
 let ambient: { source: AudioBufferSourceNode; gain: GainNode } | null = null
+let thinkingBed: {
+  osc: OscillatorNode
+  lfo: OscillatorNode
+  gain: GainNode
+  tickTimer: ReturnType<typeof setInterval>
+} | null = null
 
 /** Where the master sits when JARVIS isn't speaking. */
 let volume = 0.5
@@ -277,6 +283,67 @@ export function stopAmbient() {
     source.disconnect()
     gain.disconnect()
   }, 800)
+}
+
+/**
+ * Soft "thinking" hum + gentle rhythmic pulse played underneath waiting filler
+ * lines so gaps never feel like a frozen or crashed app.
+ */
+export function startThinkingBed() {
+  if (thinkingBed) return
+  const c = audio()
+  if (c.state !== 'running') void c.resume().catch(() => {})
+
+  const gain = c.createGain()
+  gain.gain.value = 0.0001
+  gain.connect(master!)
+
+  const lp = c.createBiquadFilter()
+  lp.type = 'lowpass'
+  lp.frequency.value = 320
+  lp.connect(gain)
+
+  const osc = c.createOscillator()
+  osc.type = 'sine'
+  osc.frequency.value = 148 // warm soft hum
+
+  const lfo = c.createOscillator()
+  const lfoGain = c.createGain()
+  lfo.frequency.value = 0.65
+  lfoGain.gain.value = 0.012
+  lfo.connect(lfoGain).connect(gain.gain)
+
+  osc.connect(lp)
+  osc.start()
+  lfo.start()
+  rampTo(gain.gain, 0.032, 0.45)
+
+  // Subtle soft tick every 2.4s between lines so the user knows she's alive.
+  const tickTimer = setInterval(() => {
+    if (!thinkingBed) return
+    blip(620, { dur: 0.055, gain: 0.035, sweepTo: 540 })
+  }, 2400)
+
+  thinkingBed = { osc, lfo, gain, tickTimer }
+}
+
+export function stopThinkingBed() {
+  if (!thinkingBed || !ctx) return
+  const { osc, lfo, gain, tickTimer } = thinkingBed
+  thinkingBed = null
+  clearInterval(tickTimer)
+  rampTo(gain.gain, 0.0001, 0.22)
+  setTimeout(() => {
+    try {
+      osc.stop()
+      lfo.stop()
+      osc.disconnect()
+      lfo.disconnect()
+      gain.disconnect()
+    } catch {
+      /* already stopped */
+    }
+  }, 280)
 }
 
 /**

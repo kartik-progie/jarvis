@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Rika Terminal</title>
+    <style>
+      :root {
+        --bg: #0c030a;
+        --panel: #140511;
+        --accent: #ff2e93;
+        --soft: #ff85c0;
+        --text: #ffeef7;
+        --dim: rgba(255, 200, 230, 0.5);
+        --border: rgba(255, 46, 147, 0.28);
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: var(--bg);
+        color: var(--text);
+        font-family: 'Cascadia Mono', 'JetBrains Mono', 'Consolas', monospace;
+        font-size: 13px;
+        line-height: 1.5;
+        overflow: hidden;
+      }
+
+      .app {
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+      }
+
+      .bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 8px 12px;
+        background: var(--panel);
+        border-bottom: 1px solid var(--border);
+        user-select: none;
+      }
+
+      .bar-left {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--accent);
+        box-shadow: 0 0 10px var(--accent);
+      }
+
+      .title {
+        font-size: 11px;
+        letter-spacing: 0.16em;
+        color: var(--soft);
+        text-transform: uppercase;
+      }
+
+      .status {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 10px;
+        font-weight: 600;
+        letter-spacing: 0.12em;
+        padding: 2px 8px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: rgba(255, 46, 147, 0.1);
+        color: var(--soft);
+        text-transform: uppercase;
+        transition: color 0.18s ease, border-color 0.18s ease, background 0.18s ease;
+      }
+
+      .status-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: currentColor;
+        box-shadow: 0 0 8px currentColor;
+      }
+
+      .status[data-phase='thinking'] {
+        color: #ffbe55;
+        border-color: rgba(255, 190, 85, 0.55);
+        background: rgba(255, 190, 85, 0.14);
+      }
+
+      .status[data-phase='tooling'] {
+        color: #c792ff;
+        border-color: rgba(199, 146, 255, 0.55);
+        background: rgba(199, 146, 255, 0.14);
+      }
+
+      .status[data-phase='speaking'] {
+        color: #ff4da6;
+        border-color: rgba(255, 77, 166, 0.65);
+        background: rgba(255, 77, 166, 0.18);
+      }
+
+      .status[data-phase='listening'] {
+        color: #4be8ff;
+        border-color: rgba(75, 232, 255, 0.55);
+        background: rgba(75, 232, 255, 0.14);
+      }
+
+      .status[data-phase='offline'] {
+        color: #ff6b81;
+        border-color: rgba(255, 107, 129, 0.45);
+        background: rgba(255, 107, 129, 0.12);
+      }
+
+      .status[data-phase='thinking'] .status-dot,
+      .status[data-phase='tooling'] .status-dot,
+      .status[data-phase='speaking'] .status-dot,
+      .status[data-phase='listening'] .status-dot,
+      .status[data-phase='boot'] .status-dot,
+      .status[data-phase='waking'] .status-dot {
+        animation: pulse-phase 1.1s ease-in-out infinite;
+      }
+
+      @keyframes pulse-phase {
+        0%,
+        100% {
+          opacity: 1;
+          transform: scale(1);
+        }
+        50% {
+          opacity: 0.35;
+          transform: scale(0.75);
+        }
+      }
+
+      .bar-right {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .btn {
+        background: transparent;
+        border: 1px solid var(--border);
+        color: var(--soft);
+        font-family: inherit;
+        font-size: 10px;
+        letter-spacing: 0.1em;
+        padding: 3px 8px;
+        border-radius: 4px;
+        cursor: pointer;
+        text-transform: uppercase;
+      }
+
+      .btn:hover {
+        border-color: var(--accent);
+        color: var(--text);
+      }
+
+      .btn.active {
+        background: rgba(255, 46, 147, 0.22);
+        border-color: var(--accent);
+        color: var(--text);
+      }
+
+      .log {
+        flex: 1;
+        overflow-y: auto;
+        padding: 12px 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .log::-webkit-scrollbar {
+        width: 6px;
+      }
+      .log::-webkit-scrollbar-thumb {
+        background: rgba(255, 46, 147, 0.3);
+        border-radius: 3px;
+      }
+
+      .empty {
+        color: var(--dim);
+        font-size: 12px;
+        margin-top: 6px;
+      }
+
+      .line {
+        display: flex;
+        gap: 10px;
+        align-items: baseline;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+
+      .who {
+        flex: 0 0 46px;
+        font-size: 11px;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+
+      .line.user .who {
+        color: var(--dim);
+      }
+      .line.user .msg {
+        color: rgba(255, 238, 247, 0.72);
+      }
+
+      .line.rika .who {
+        color: var(--accent);
+      }
+      .line.rika .msg {
+        color: var(--text);
+      }
+
+      .err-bar {
+        display: none;
+        padding: 8px 12px;
+        background: rgba(255, 59, 92, 0.16);
+        border-top: 1px solid rgba(255, 59, 92, 0.45);
+        color: #ff8fa3;
+        font-size: 12px;
+        word-break: break-word;
+      }
+
+      .err-bar.show {
+        display: block;
+      }
+
+      .prompt {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 10px 12px;
+        background: var(--panel);
+        border-top: 1px solid var(--border);
+      }
+
+      .caret {
+        color: var(--accent);
+        font-weight: 700;
+        user-select: none;
+      }
+
+      .input {
+        flex: 1;
+        background: transparent;
+        border: 0;
+        outline: none;
+        color: var(--text);
+        font-family: inherit;
+        font-size: 13px;
+      }
+
+      .input::placeholder {
+        color: var(--dim);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="app">
+      <div class="bar">
+        <div class="bar-left">
+          <span class="dot" id="dot"></span>
+          <span class="title">RIKA // TERMINAL</span>
+          <span class="status" id="status" data-phase="dormant">
+            <span class="status-dot"></span>
+            <span id="statusText">READY</span>
+          </span>
+        </div>
+        <div class="bar-right">
+          <button class="btn" id="pinBtn" title="Toggle always on top">PIN</button>
+          <button class="btn" id="stopBtn" title="Stop speaking (Esc)">STOP</button>
+        </div>
+      </div>
+
+      <div class="log" id="log">
+        <div class="empty">Type a message below and press Enter. Rika will answer here and out loud.</div>
+      </div>
+
+      <div class="err-bar" id="errBar"></div>
+
+      <form class="prompt" id="form">
+        <span class="caret">&gt;</span>
+        <input
+          class="input"
+          id="input"
+          type="text"
+          autocomplete="off"
+          placeholder="Message Rika..."
+          autofocus
+        />
+      </form>
+    </div>
+
+    <script>
+      const api = window.rikaTerminal
+      const logEl = document.getElementById('log')
+      const formEl = document.getElementById('form')
+      const inputEl = document.getElementById('input')
+      const statusEl = document.getElementById('status')
+      const statusTextEl = document.getElementById('statusText')
+      const errBar = document.getElementById('errBar')
+      const pinBtn = document.getElementById('pinBtn')
+      const stopBtn = document.getElementById('stopBtn')
+
+      let pinned = false
+
+      function renderTurns(turns) {
+        if (!Array.isArray(turns) || turns.length === 0) return
+        logEl.innerHTML = ''
+        for (const t of turns) {
+          const row = document.createElement('div')
+          row.className = 'line ' + (t.role === 'user' ? 'user' : 'rika')
+          const who = document.createElement('span')
+          who.className = 'who'
+          who.textContent = t.role === 'user' ? 'you >' : 'rika>'
+          const msg = document.createElement('span')
+          msg.className = 'msg'
+          msg.textContent = t.text || (t.role === 'user' ? '' : '…')
+          row.appendChild(who)
+          row.appendChild(msg)
+          logEl.appendChild(row)
+        }
+        logEl.scrollTop = logEl.scrollHeight
+      }
+
+      formEl.addEventListener('submit', (e) => {
+        e.preventDefault()
+        const text = inputEl.value.trim()
+        if (!text) return
+        inputEl.value = ''
+        api?.send(text)
+      })
+
+      window.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          api?.stop()
+        }
+      })
+
+      pinBtn.addEventListener('click', () => {
+        pinned = !pinned
+        pinBtn.classList.toggle('active', pinned)
+        api?.setAlwaysOnTop(pinned)
+      })
+
+      stopBtn.addEventListener('click', () => {
+        api?.stop()
+        inputEl.focus()
+      })
+
+      api?.onTurns((turns) => renderTurns(turns))
+      const PHASE_LABELS = {
+        dormant: 'READY',
+        boot: 'BOOTING',
+        waking: 'WAKING',
+        listening: 'LISTENING',
+        thinking: 'THINKING',
+        tooling: 'RUNNING TOOL',
+        speaking: 'SPEAKING',
+        offline: 'OFFLINE',
+      }
+
+      api?.onPhase((phase) => {
+        const key = String(phase || 'dormant').toLowerCase()
+        statusEl.dataset.phase = key
+        statusTextEl.textContent = PHASE_LABELS[key] || key.toUpperCase()
+      })
+      api?.onError((err) => {
+        if (err) {
+          errBar.textContent = 'err > ' + err
+          errBar.classList.add('show')
+        } else {
+          errBar.textContent = ''
+          errBar.classList.remove('show')
+        }
+      })
+    </script>
+  </body>
+</html>

@@ -1,14 +1,7 @@
 /**
- * The only thing the page is allowed to say to the desktop shell.
- *
- * Context isolation is on, so the page cannot reach Electron itself. This
- * exposes one function, in one direction, carrying one string: which phase
- * JARVIS is in. The window uses it to appear when the wake word lands and to
- * step back when the exchange ends.
- *
- * Deliberately not a general bridge. A voice agent that reads web pages should
- * not have a channel into the shell that can do more than this, and a page
- * that is served from our own loopback origin is still a page.
+ * Preload bridge for both the main Rika interface window and the compact
+ * Rika Terminal window. Context isolation stays on; only explicit, narrow
+ * channels are exposed.
  */
 const { contextBridge, ipcRenderer } = require('electron')
 
@@ -23,15 +16,63 @@ const PHASES = new Set([
   'speaking',
 ])
 
-// Surfaced so a window that starts hidden can be shown to have wired itself
-// up at all — the failure mode otherwise is a page that silently stays a
-// browser page and waits forever for a click nobody can give it.
 console.log('[jarvis] desktop preload ready')
 
+// Main Rika reactor window API
 contextBridge.exposeInMainWorld('jarvisDesktop', {
   phase: (phase) => {
     if (typeof phase === 'string' && PHASES.has(phase)) {
       ipcRenderer.send('jarvis:phase', phase)
     }
+  },
+  turns: (turns) => {
+    if (Array.isArray(turns)) {
+      ipcRenderer.send('rika:turns', turns)
+    }
+  },
+  error: (error) => {
+    ipcRenderer.send('rika:error', typeof error === 'string' ? error : null)
+  },
+  onTerminalSend: (cb) => {
+    const handler = (_event, text) => {
+      if (typeof text === 'string') cb(text)
+    }
+    ipcRenderer.on('rika:terminal-send', handler)
+    return () => ipcRenderer.removeListener('rika:terminal-send', handler)
+  },
+  onTerminalStop: (cb) => {
+    const handler = () => cb()
+    ipcRenderer.on('rika:terminal-stop', handler)
+    return () => ipcRenderer.removeListener('rika:terminal-stop', handler)
+  },
+})
+
+// Compact Rika Terminal window API
+contextBridge.exposeInMainWorld('rikaTerminal', {
+  send: (text) => {
+    if (typeof text === 'string' && text.trim()) {
+      ipcRenderer.send('rika:terminal-send', text)
+    }
+  },
+  stop: () => {
+    ipcRenderer.send('rika:terminal-stop')
+  },
+  setAlwaysOnTop: (flag) => {
+    ipcRenderer.send('rika:terminal-pin', Boolean(flag))
+  },
+  onTurns: (cb) => {
+    const handler = (_event, turns) => cb(turns)
+    ipcRenderer.on('rika:turns', handler)
+    return () => ipcRenderer.removeListener('rika:turns', handler)
+  },
+  onPhase: (cb) => {
+    const handler = (_event, phase) => cb(phase)
+    ipcRenderer.on('rika:phase', handler)
+    return () => ipcRenderer.removeListener('rika:phase', handler)
+  },
+  onError: (cb) => {
+    const handler = (_event, error) => cb(error)
+    ipcRenderer.on('rika:error', handler)
+    return () => ipcRenderer.removeListener('rika:error', handler)
   },
 })

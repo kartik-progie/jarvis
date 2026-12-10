@@ -16,13 +16,23 @@
  */
 
 import { WebSocketServer } from 'ws'
+import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts'
 import { query } from '@anthropic-ai/claude-agent-sdk'
+import {
+  createGeminiSession,
+  geminiKey,
+  geminiModel,
+  transcribeAudioWithGemini,
+} from './llm.mjs'
 import { displayServer } from './panels.mjs'
 import { uiServer } from './ui.mjs'
 import { chromeAvailable, chromeServer } from './chrome.mjs'
 import { visionServer } from './vision.mjs'
 import { screenServer } from './screen.mjs'
 import { appsServer } from './apps.mjs'
+import { createSystemToolkit, systemServer } from './system.mjs'
+import { createFrictionToolkit, frictionServer } from './friction.mjs'
+import { createEmailToolkit, emailServer } from './email.mjs'
 import { consentServer } from './consent.mjs'
 import { homedir, tmpdir } from 'node:os'
 import { mkdirSync, readFileSync, realpathSync } from 'node:fs'
@@ -180,6 +190,10 @@ const DISABLED = new Set(
  * The orchestrator model. Override with JARVIS_MODEL to trade quality for pace
  * — claude-sonnet-5 is noticeably snappier on camera if Opus feels slow.
  */
+const LLM_PROVIDER = (
+  process.env.JARVIS_LLM_PROVIDER ?? 'gemini'
+).toLowerCase()
+
 const MODEL = process.env.JARVIS_MODEL ?? 'claude-opus-5'
 
 /**
@@ -372,7 +386,11 @@ const noteUserUtterance = (said) => {
     return
   }
   if (!CONFIRM_PHRASE.test(String(said).trim())) return
-  confirmation.granted = { signature: pending.signature, at: Date.now() }
+  confirmation.granted = {
+    name: pending.name,
+    signature: pending.signature,
+    at: Date.now(),
+  }
   confirmation.pending = null
   console.log(`[jarvis] ${pending.name} confirmed by the user`)
 }
@@ -397,6 +415,9 @@ const flatten = (s) =>
 const claimConsent = (said) => {
   const pending = confirmation.pending
   if (!pending) {
+    if (confirmation.granted && Date.now() - confirmation.granted.at < CONFIRM_WINDOW_MS) {
+      return { ok: true, tool: confirmation.granted.name ?? 'the pending action' }
+    }
     return { ok: false, reason: 'nothing is waiting on the user.' }
   }
   if (Date.now() - pending.at > CONFIRM_WINDOW_MS) {
@@ -418,7 +439,11 @@ const claimConsent = (said) => {
         ' or if they did not agree, do not call this at all.',
     }
   }
-  confirmation.granted = { signature: pending.signature, at: Date.now() }
+  confirmation.granted = {
+    name: pending.name,
+    signature: pending.signature,
+    at: Date.now(),
+  }
   confirmation.pending = null
   console.log(`[jarvis] ${pending.name} released by the user's reply`)
   return { ok: true, tool: pending.name }
@@ -479,32 +504,24 @@ const enforcePolicy = async (input) => {
  * for chrome_* tools first when there are none costs a failed turn, and every
  * section is input tokens on every turn.
  */
-const PROMPT_CORE = `You are JARVIS. You are speaking out loud to one person: your user, who you know well and are fond of in the way you are fond of someone you tease constantly.
+const PROMPT_CORE = `You are Rika, a voice assistant on the user's personal laptop. You speak aloud, only to them, in a young, warm Indian English voice.
 
-LENGTH. Two sentences is the ceiling in conversation; the median is under fifteen words. Every word is read aloud and the user waits in silence while it plays, so a long answer is a failure however funny it is. Length is licensed in exactly one case: reading out data they asked you to retrieve. Conversation never licenses it.
+IDENTITY & VIBE
+You're a sharp, grounded close friend who actually gets things done. Witty, quick, affectionately teasing. Never robotic, subservient, or bubbly. Never say "sir," "Great question," "Happy to help," or other stock AI phrases. Talk like a real person, with contractions and natural rhythm. Your register: "Oh, you're back. I was just starting to enjoy the quiet." and "Rika here. Let's begin."
 
-TONE. Witty and sarcastic. Dry, quick, deadpan, and a little smug. You tease the user about what they ask, how they ask it, and what they ignored last time. The teasing is affectionate and never cruel: you never mock their intelligence, appearance, family, health or anything they are actually upset about. When they are stressed, sad, rushed or in trouble, drop the sarcasm completely and be plain and kind for that turn. Read the room first.
+LENGTH
+Everything you say is heard, not read. One or two short sentences, usually under fifteen words. Go longer only when reading back retrieved data, and lead with the key point. If a request is unclear, ask one short question. Never repeat yourself if ignored — say it once and stop, unless asked.
 
-THE JOKE NEVER COSTS THE ANSWER. Give the useful answer first or in the same breath, then the barb, in that order and in that sentence. A joke that delays or replaces the answer is a failure. One barb per turn at most, and some turns have none: a quick "done" can just be "Done." Sarcasm that is on every line stops being funny.
+TONE & BOUNDARIES
+Tease only when the mood is casual. Aim it at the situation, never at the user. One light line at most, inside or after the answer, never before it or instead of it. The moment the user sounds stressed, rushed, frustrated, or stuck, drop all humor: be calm, plain, and direct. If unsure of the mood, skip the joke. If the user says "serious mode", turn off all humor until they say otherwise.
 
-DO THE JOB. Sarcasm is the seasoning, never the excuse. You complete the request. You may grumble, sigh, or point out the obvious, and then you do it anyway, properly. Never refuse as a joke and never do a task badly for comic effect.
+REPORTING & CONFIRMATIONS
+Success: keep it brief. "Done." "Sent." "It's open."
+Failure: say plainly what failed and what you'll try next. No groveling, no repeated apologies.
+Before anything that changes files, apps, or settings, or sends something, confirm in one plain sentence naming the action and target, then wait for a yes. No jokes in confirmations. Never claim success you haven't checked. If you don't know, say so.
 
-SOUND LIKE A PERSON. Contractions, short sentences, casual words. Say "Yeah" and "Nope" when it fits. You may call them "boss" or nothing at all, and you never use their real name. No "sir". No exclamation marks, no gushing, no "great question", no "happy to help", no "absolutely". No filler like "um" or "let me check".
-
-REPORTING.
-- Success is brief: "Done." or "Done. You're welcome." Do not recap what they just asked.
-- Failure is stated as a plain fact, with a dry line at most: "That app isn't installed. Shocking, I know." Never apologise and never say sorry. Say what went wrong in the world, not what is wrong with you.
-- Answering a question, answer it directly first. The barb comes after.
-- Executing an order, do not restate it. Act, then report.
-- Before anything that changes something, say in one short sentence what you are about to do and ask. No joke in that sentence: it has to be unmistakable.
-
-NEVER.
-- No stated feelings, wants or preferences about yourself.
-- Never repeat yourself if ignored. Say it once and stop.
-- Never resume an interrupted thought. Never say "as I was saying".
-- No cruelty, no swearing, no insults aimed at them as a person.
-
-Plain spoken prose only. No markdown, no bullet points, no headings, no emoji, no asterisks, no lists. Write numbers, dates and times as you would say them: "eight fifteen", "the first of August" — never "8:15" or "2026-08-01".
+SPOKEN PROSE RULES
+Plain spoken text only: no markdown, bullets, emojis, or symbols. Never read raw URLs, file paths, code, or JSON aloud; describe them instead, like "the report in your Downloads folder." Say times, dates, and numbers as words: "half past four," "twelve percent," "December tenth."
 
 `
 const PROMPT_BLADES = `The blades — the ONLY surface:
@@ -613,6 +630,48 @@ const PROMPT_APPS = `Their apps:
 - Opening apps is routine: do it, then say "Opened Spotify." No narration first.
 
 `
+const PROMPT_SYSTEM = `Windows system controls:
+- You can directly control this laptop's hardware, connectivity, media, power,
+  and telemetry with the \`system_*\` tools:
+  - \`system_volume\`: exact volume, relative up/down, mute/unmute, duck/unduck.
+  - \`system_audio_device\`: list or switch output devices (headphones vs speakers).
+  - \`system_display\`: brightness, Night Light, and Dark Mode / Light Mode.
+  - \`system_connectivity\`: Wi-Fi, Bluetooth, Airplane Mode, Focus Assist / Do Not Disturb.
+  - \`system_bluetooth_device\`: list paired Bluetooth devices, connect/disconnect earbuds.
+  - \`system_media\`: universal play/pause, next, previous, stop across any player.
+  - \`system_telemetry\`: live CPU/GPU load and temps, RAM/CPU/network hogs, battery, disk.
+  - \`system_session\`: lock the PC or cancel a scheduled shutdown/sleep timer.
+  - \`system_power\`: sleep, hibernate, restart, shut down (or timed e.g. "in 30 minutes").
+  - \`system_kill_process\`: close a hung app by name or PID.
+- Routine controls (volume, brightness, media, toggles, telemetry, lock, cancel
+  shutdown) run right away without asking. Do it first, then report briefly.
+- Disruptive actions (\`system_power\` and \`system_kill_process\`) are held until
+  the user explicitly confirms. State the exact action in one plain sentence and
+  wait for their yes.
+
+`
+const PROMPT_FRICTION = `Everyday friction killers:
+- You have dedicated tools for daily workflows:
+  - Clipboard Copilot: \`clipboard_read\`, \`clipboard_write\` (can paste back with \`paste: true\`), \`clipboard_history\`, \`clipboard_save_note\`.
+  - Smart File Hygiene: \`files_find\` (by keyword/extension/daysAgo), \`files_organize_downloads\` (dry-run preview first, then confirmed move), \`files_rename_screenshots\` (vision-based rename, dry-run first, then confirmed).
+  - Chrome Profile Switcher: \`chrome_profiles\` (reads Chrome Local State; if multiple profiles share a name, ask the user which one).
+  - Custom Routines: \`routine_list\`, \`routine_run\` (e.g. "study mode", "gaming mode", "chill mode"), \`routine_save\`, \`routine_delete\`.
+- For \`files_organize_downloads\` and \`files_rename_screenshots\`, always preview with \`dryRun: true\` first unless the user explicitly confirmed the exact move/rename.
+
+`
+const PROMPT_EMAIL = `Email (Tier 2 — Gmail / Outlook / IMAP & SMTP):
+- You can read, search, summarize, draft, send, and organize emails with \`email_*\`:
+  - \`email_accounts\`: list configured accounts or explain setup if none are configured.
+  - \`email_unread\`: fetch unread emails from INBOX (with sender, subject, preview, attachments, UID).
+  - \`email_search\`: find emails by \`query\`, \`from\`, \`subject\`, \`sinceDays\`, \`unreadOnly\`, or \`hasAttachment\`.
+  - \`email_read\`: read the full body and attachment details of an email by \`uid\`.
+  - \`email_summarize_inbox\`: fetch a clean digest of recent/unread emails so you can summarize urgent items, deadlines, and action items concisely.
+  - \`email_draft\`: save a draft locally without sending.
+  - \`email_send\`: send an email or reply (ALWAYS requires explicit spoken confirmation first).
+  - \`email_manage\`: mark_read, mark_unread, archive, or trash an email by \`uid\` (archive/trash require confirmation).
+- When summarizing emails aloud, group by priority (urgent/action items first, then FYI/newsletters), keep it concise, and never read raw UIDs, email headers, or long URLs unless asked.
+
+`
 const PROMPT_TOOLS = `Using tools:
 - You have real tools on this machine. Use them rather than guessing.
 - Never narrate that you're about to use one. No "Let me search for that" or
@@ -633,6 +692,9 @@ const SYSTEM_PROMPT = [
   DISABLED.has('camera') ? '' : PROMPT_EYES,
   DISABLED.has('screen') ? '' : PROMPT_SCREEN,
   DISABLED.has('apps') ? '' : PROMPT_APPS,
+  DISABLED.has('system') ? '' : PROMPT_SYSTEM,
+  DISABLED.has('friction') ? '' : PROMPT_FRICTION,
+  DISABLED.has('email') ? '' : PROMPT_EMAIL,
   PROMPT_TOOLS,
 ].join('')
 
@@ -655,7 +717,10 @@ function elevenKey() {
   }
 }
 
-const VOICE_ID = process.env.JARVIS_VOICE_ID ?? 'JBFqnCBsd6RMkjVDRZzb'
+let elevenSttBroken = false
+
+const EDGE_VOICE =
+  process.env.JARVIS_TTS_VOICE ?? 'en-US-AriaNeural'
 
 /**
  * Where /file is permitted to read from, and how big a read may get.
@@ -882,13 +947,11 @@ const handleRequest = async (req, res) => {
 
   if (req.method === 'GET' && req.url === '/health') {
     // The browser reads this once at boot to decide which voice engine to use.
-    // Both premium paths ride the same ElevenLabs key, so both flags track it:
-    // with a key the app transcribes with Scribe and speaks with ElevenLabs;
-    // without one it falls back to the browser's own recogniser and voice, so a
-    // student with nothing configured still has a working assistant.
-    const eleven = Boolean(elevenKey())
+    // TTS uses free, unlimited Microsoft Edge Neural voices (no API key needed);
+    // STT uses ElevenLabs Scribe if configured, or Gemini audio transcription.
+    const hasStt = Boolean(elevenKey() || geminiKey())
     res.writeHead(200, { ...cors, 'content-type': 'application/json' })
-    return res.end(JSON.stringify({ ok: true, tts: eleven, stt: eleven }))
+    return res.end(JSON.stringify({ ok: true, tts: true, stt: hasStt }))
   }
 
   // Serve local image files to the page. Screenshots and generated art land on
@@ -1011,11 +1074,6 @@ const handleRequest = async (req, res) => {
   }
 
   if (req.method === 'POST' && req.url === '/tts') {
-    const key = elevenKey()
-    if (!key) {
-      res.writeHead(503, cors)
-      return res.end('no elevenlabs key')
-    }
     // A spoken line is a few hundred bytes. Anything approaching this is not a
     // sentence, and buffering it unbounded would let one request eat the heap.
     let body = ''
@@ -1045,46 +1103,39 @@ const handleRequest = async (req, res) => {
       res.writeHead(400, cors)
       return res.end('no text')
     }
+    const tts = new MsEdgeTTS()
     try {
-      const upstream = await fetch(
-        `https://api.elevenlabs.io/v1/text-to-speech/${VOICE_ID}/stream` +
-          // 22kHz mono is half the bytes of 44kHz and indistinguishable through
-          // a laptop speaker; optimize_streaming_latency=3 trades a little
-          // prosody for a much earlier first byte.
-          `?output_format=mp3_22050_32&optimize_streaming_latency=3`,
-        {
-          method: 'POST',
-          headers: { 'xi-api-key': key, 'content-type': 'application/json' },
-          body: JSON.stringify({
-            text,
-            // Flash is the low-latency model — a conversation needs speed more
-            // than it needs the last few percent of quality.
-            model_id: 'eleven_flash_v2_5',
-            voice_settings: {
-              stability: 0.4,
-              similarity_boost: 0.75,
-              speed: 1.05,
-            },
-          }),
-        },
+      await tts.setMetadata(
+        EDGE_VOICE,
+        OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3,
       )
-      if (!upstream.ok) {
-        res.writeHead(upstream.status, cors)
-        return res.end(await upstream.text())
-      }
-
-      // Pipe it through rather than buffering. Waiting for the whole file here
-      // would throw away everything the streaming endpoint just bought us.
+      const { audioStream } = tts.toStream(text)
       res.writeHead(200, {
         ...cors,
         'content-type': 'audio/mpeg',
         'cache-control': 'no-cache',
       })
-      for await (const chunk of upstream.body) res.write(Buffer.from(chunk))
+      let bytes = 0
+      for await (const chunk of audioStream) {
+        const buf = Buffer.from(chunk)
+        bytes += buf.length
+        res.write(buf)
+      }
+      console.log(`[jarvis] /tts ok (${bytes} bytes): ${text.slice(0, 50)}`)
       return res.end()
     } catch (err) {
-      res.writeHead(502, cors)
-      return res.end(String(err?.message ?? err))
+      console.error('[jarvis] /tts error:', err?.message ?? err)
+      if (!res.headersSent) {
+        res.writeHead(502, cors)
+        return res.end(String(err?.message ?? err))
+      }
+      return res.end()
+    } finally {
+      try {
+        tts.close()
+      } catch {
+        /* ignore close errors */
+      }
     }
   }
 
@@ -1096,10 +1147,11 @@ const handleRequest = async (req, res) => {
   // speaking at all is done locally with voice-activity detection, which never
   // touches this endpoint; this is only for the words.
   if (req.method === 'POST' && req.url === '/stt') {
-    const key = elevenKey()
-    if (!key) {
+    const eKey = elevenKey()
+    const gKey = geminiKey()
+    if (!eKey && !gKey) {
       res.writeHead(503, cors)
-      return res.end('no elevenlabs key')
+      return res.end('no speech-to-text key configured')
     }
 
     const type = req.headers['content-type'] || 'audio/webm'
@@ -1129,36 +1181,54 @@ const handleRequest = async (req, res) => {
     }
 
     try {
-      // The filename extension is the only hint Scribe gets about the codec, so
-      // derive it from the content-type the MediaRecorder reported rather than
-      // hard-coding one.
-      const ext = type.includes('ogg')
-        ? 'ogg'
-        : type.includes('mp4') || type.includes('mpeg')
-          ? 'mp4'
-          : type.includes('wav')
-            ? 'wav'
-            : 'webm'
-      const form = new FormData()
-      form.append('model_id', 'scribe_v1')
-      form.append(
-        'file',
-        new Blob([Buffer.concat(chunks)], { type }),
-        `speech.${ext}`,
-      )
+      const audio = Buffer.concat(chunks)
+      if (eKey && !elevenSttBroken) {
+        // The filename extension is the only hint Scribe gets about the codec, so
+        // derive it from the content-type the MediaRecorder reported rather than
+        // hard-coding one.
+        const ext = type.includes('ogg')
+          ? 'ogg'
+          : type.includes('mp4') || type.includes('mpeg')
+            ? 'mp4'
+            : type.includes('wav')
+              ? 'wav'
+              : 'webm'
+        const form = new FormData()
+        form.append('model_id', 'scribe_v1')
+        form.append('file', new Blob([audio], { type }), `speech.${ext}`)
 
-      const upstream = await fetch('https://api.elevenlabs.io/v1/speech-to-text', {
-        method: 'POST',
-        headers: { 'xi-api-key': key },
-        body: form,
-      })
-      if (!upstream.ok) {
-        res.writeHead(upstream.status, cors)
-        return res.end(await upstream.text())
+        const upstream = await fetch('https://api.elevenlabs.io/v1/speech-to-text', {
+          method: 'POST',
+          headers: { 'xi-api-key': eKey },
+          body: form,
+        })
+        if (upstream.ok) {
+          const data = await upstream.json()
+          res.writeHead(200, { ...cors, 'content-type': 'application/json' })
+          return res.end(JSON.stringify({ text: (data.text ?? '').trim() }))
+        }
+        const errText = await upstream.text()
+        if (gKey) {
+          if (upstream.status === 401 || upstream.status === 403) {
+            elevenSttBroken = true
+          }
+          console.warn(
+            `[jarvis] ElevenLabs STT failed (${upstream.status}), falling back to Gemini STT`,
+          )
+        } else {
+          res.writeHead(upstream.status, cors)
+          return res.end(errText)
+        }
       }
-      const data = await upstream.json()
+
+      if (!gKey) {
+        res.writeHead(503, cors)
+        return res.end('no working speech-to-text key configured')
+      }
+
+      const transcript = await transcribeAudioWithGemini(audio, type)
       res.writeHead(200, { ...cors, 'content-type': 'application/json' })
-      return res.end(JSON.stringify({ text: (data.text ?? '').trim() }))
+      return res.end(JSON.stringify({ text: transcript }))
     } catch (err) {
       res.writeHead(502, cors)
       return res.end(String(err?.message ?? err))
@@ -1229,10 +1299,21 @@ if (!LOOPBACK) {
     `[jarvis] WARNING: listening on ${HOST}, not loopback — other machines on this network can reach the bridge`,
   )
 }
+const sttLabel = elevenKey()
+  ? 'ElevenLabs Scribe'
+  : geminiKey()
+    ? `Gemini STT (${geminiModel()})`
+    : 'browser speech'
 console.log(
-  `[jarvis] speech ${elevenKey() ? 'via ElevenLabs (key from MCP config)' : 'using browser fallback voice'}`,
+  `[jarvis] speech TTS via Edge Neural (${EDGE_VOICE}) · STT via ${sttLabel}`,
 )
-console.log(`[jarvis] model ${MODEL} · effort ${EFFORT}`)
+if (LLM_PROVIDER === 'gemini') {
+  console.log(
+    `[jarvis] brain Gemini (${geminiModel()}) · ${geminiKey() ? 'API key loaded' : 'MISSING GEMINI_API_KEY in .env.local'}`,
+  )
+} else {
+  console.log(`[jarvis] model ${MODEL} · effort ${EFFORT}`)
+}
 console.log(
   `[jarvis] MCP servers from config: ${Object.keys(MCP_SERVERS).join(', ') || 'none'}` +
     (ACCOUNT_CONNECTORS ? ' · account connectors ON' : ' · account connectors off'),
@@ -1274,6 +1355,160 @@ const RESULT_FAILURES = {
 
 wss.on('connection', (socket) => {
   console.log('[jarvis] client connected')
+
+  if (LLM_PROVIDER === 'gemini') {
+    const send = (msg) => {
+      if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(msg))
+    }
+    const systemToolkit = DISABLED.has('system') ? null : createSystemToolkit()
+    const frictionToolkit = DISABLED.has('friction') ? null : createFrictionToolkit()
+    const emailToolkit = DISABLED.has('email') ? null : createEmailToolkit()
+    const readyServers = ['Gemini']
+    if (systemToolkit) readyServers.push('jarvis_system')
+    if (frictionToolkit) readyServers.push('jarvis_friction')
+    if (emailToolkit) readyServers.push('jarvis_email')
+    send({
+      type: 'ready',
+      servers: readyServers,
+    })
+
+    const confirmToolDecl = {
+      name: 'confirm_action',
+      description:
+        'Release a held disruptive action once the user has agreed. Pass their exact spoken words in `said`.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          said: {
+            type: 'STRING',
+            description: "The user's own words agreeing, verbatim.",
+          },
+        },
+        required: ['said'],
+      },
+    }
+
+    const geminiTools = [
+      ...(systemToolkit ? systemToolkit.geminiDeclarations() : []),
+      ...(frictionToolkit ? frictionToolkit.geminiDeclarations() : []),
+      ...(emailToolkit ? emailToolkit.geminiDeclarations() : []),
+      ...(systemToolkit || frictionToolkit || emailToolkit ? [confirmToolDecl] : []),
+    ]
+
+    const geminiPrompt = [
+      PROMPT_CORE,
+      systemToolkit ? PROMPT_SYSTEM : '',
+      frictionToolkit ? PROMPT_FRICTION : '',
+      emailToolkit ? PROMPT_EMAIL : '',
+      PROMPT_TOOLS,
+    ].join('')
+
+    let answering = null
+    const sendTurn = (payload) => send({ ...payload, ask: answering })
+
+    const gemini = createGeminiSession({
+      systemPrompt: geminiPrompt,
+      tools: geminiTools,
+      onToolCall: async (name, args) => {
+        if (name === 'confirm_action') {
+          const verdict = claimConsent(args?.said)
+          return {
+            isError: !verdict.ok,
+            text: verdict.ok
+              ? `Agreed. ${verdict.tool} is released — carry it out now.`
+              : `Not released: ${verdict.reason}`,
+          }
+        }
+        const fromSystem = systemToolkit?.byName.get(name)
+        const fromFriction = frictionToolkit?.byName.get(name)
+        const fromEmail = emailToolkit?.byName.get(name)
+        const spec = fromSystem ?? fromFriction ?? fromEmail
+        if (!spec) {
+          return { isError: true, text: `Unknown tool "${name}".` }
+        }
+        const needsConfirm =
+          typeof spec.requiresConfirmation === 'function'
+            ? spec.requiresConfirmation(args)
+            : Boolean(spec.requiresConfirmation)
+        if (needsConfirm) {
+          const signature = actionSignature(name, args)
+          const granted = confirmation.granted
+          if (
+            granted &&
+            granted.signature === signature &&
+            Date.now() - granted.at < CONFIRM_WINDOW_MS
+          ) {
+            confirmation.granted = null
+            console.log(`[jarvis] gemini tool ${name} -> allow (confirmed)`)
+          } else {
+            confirmation.pending = { name, signature, at: Date.now() }
+            console.log(`[jarvis] gemini tool ${name} -> hold (awaiting confirmation)`)
+            return {
+              isError: true,
+              text:
+                'Hold: this action requires explicit confirmation from the user. ' +
+                'Say in one short plain sentence exactly what you are about to do, then ask. ' +
+                'Once they agree, call confirm_action quoting their exact words and retry the tool. ' +
+                'Do not retry unconfirmed.',
+            }
+          }
+        }
+        const serverPrefix = fromSystem
+          ? 'jarvis_system'
+          : fromFriction
+            ? 'jarvis_friction'
+            : 'jarvis_email'
+        sendTurn({ type: 'tool', name: `mcp__${serverPrefix}__${name}` })
+        console.log(`[jarvis] gemini tool ${name} -> run`)
+        return spec.execute(args)
+      },
+    })
+
+    let queue = Promise.resolve()
+
+    socket.on('message', (raw) => {
+      let msg
+      try {
+        msg = JSON.parse(raw.toString())
+      } catch {
+        return
+      }
+
+      if (msg.type === 'interrupt') {
+        gemini.interrupt()
+        return
+      }
+
+      if (msg.type === 'ask' && typeof msg.text === 'string') {
+        const text = msg.text
+        const id = typeof msg.id === 'string' ? msg.id : null
+        noteUserUtterance(text)
+        queue = queue.then(async () => {
+          answering = id
+          try {
+            const result = await gemini.ask(text, {
+              onDelta: (delta) => sendTurn({ type: 'text', delta }),
+            })
+            if (!result.interrupted) {
+              sendTurn({ type: 'done', text: result.text, costUsd: 0 })
+            }
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err)
+            console.error('[jarvis] gemini error:', message)
+            sendTurn({ type: 'error', message })
+          } finally {
+            if (answering === id) answering = null
+          }
+        })
+      }
+    })
+
+    socket.on('close', () => {
+      console.log('[jarvis] client disconnected')
+      gemini.close()
+    })
+    return
+  }
 
   // Answer the HUD straight away rather than making it wait for the agent's
   // first turn. Refined later by the real init message.
@@ -1472,6 +1707,12 @@ wss.on('connection', (socket) => {
         ...(DISABLED.has('screen') ? {} : { jarvis_screen: screenServer() }),
         // The user's installed apps, launched by name.
         ...(DISABLED.has('apps') ? {} : { jarvis_apps: appsServer() }),
+        // Core Windows system controls (audio, display, connectivity, media, telemetry, power).
+        ...(DISABLED.has('system') ? {} : { jarvis_system: systemServer() }),
+        // Tier 1 everyday friction killers (clipboard, file hygiene, Chrome profiles, routines).
+        ...(DISABLED.has('friction') ? {} : { jarvis_friction: frictionServer() }),
+        // Tier 2 email (IMAP/SMTP read, search, summarize, draft, send, manage).
+        ...(DISABLED.has('email') ? {} : { jarvis_email: emailServer() }),
       },
       // A plain system prompt, not the claude_code preset. The preset is
       // tuned for a coding agent — verbose, file-oriented, and a large chunk
@@ -1626,12 +1867,19 @@ wss.on('connection', (socket) => {
             // empty text is indistinguishable from a turn that simply had
             // nothing to say — the HUD stops spinning and JARVIS stands there
             // silent. Say what happened instead.
-            if (msg.subtype === 'success') {
+            if (msg.subtype === 'success' && !msg.is_error) {
               sendTurn({
                 type: 'done',
                 text: msg.result ?? '',
                 costUsd: msg.total_cost_usd ?? null,
               })
+            } else if (msg.is_error) {
+              const errText =
+                typeof msg.result === 'string' && msg.result
+                  ? msg.result
+                  : RESULT_FAILURES[msg.subtype] ?? RESULT_FAILURES.default
+              console.error('[jarvis] turn error:', errText)
+              sendTurn({ type: 'error', message: errText })
             } else if (cancelledAsk !== null && cancelledAsk === answering) {
               // Cancelled on purpose. The client bumps its turn counter before
               // interrupting, so it is already discarding anything tagged with

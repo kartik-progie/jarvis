@@ -3,9 +3,9 @@
 :root {
   /* The interface cyan. `--accent` is re-declared per phase and per panel;
      this one stays put and is what anything neutral pins itself to. */
-  --interface: #00e5ff;
+  --interface: #ff2e93;
   --accent: var(--interface);
-  --bg: #01060c;
+  --bg: #0a0208;
   font-family: 'Chakra Petch', system-ui, sans-serif;
   color-scheme: dark;
 }
@@ -34,8 +34,8 @@ body::after {
     radial-gradient(ellipse at center, transparent 30%, rgba(0, 0, 0, 0.55) 100%),
     repeating-linear-gradient(
       0deg,
-      rgba(0, 229, 255, 0.028) 0px,
-      rgba(0, 229, 255, 0.028) 1px,
+      rgba(255, 46, 147, 0.032) 0px,
+      rgba(255, 46, 147, 0.032) 1px,
       transparent 1px,
       transparent 3px
     );
@@ -259,7 +259,7 @@ body::after {
 .log {
   position: absolute;
   left: 50%;
-  bottom: 132px;
+  bottom: 152px;
   transform: translateX(-50%);
   width: min(760px, 68vw);
   display: flex;
@@ -288,7 +288,7 @@ body::after {
 
 .log-user .log-text { opacity: 0.52; }
 .log-jarvis .log-text {
-  color: #eaf9ff;
+  color: #ffeef7;
   text-shadow: 0 0 26px color-mix(in srgb, var(--accent) 45%, transparent);
 }
 
@@ -297,7 +297,7 @@ body::after {
 .caption {
   position: absolute;
   left: 50%;
-  bottom: 88px;
+  bottom: 112px;
   transform: translateX(-50%);
   font-size: 16px;
   text-transform: none;
@@ -311,7 +311,7 @@ body::after {
 .error {
   position: absolute;
   left: 50%;
-  bottom: 52px;
+  bottom: 100px;
   transform: translateX(-50%);
   color: #ff6b6b;
   font-size: 10px;

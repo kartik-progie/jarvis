@@ -54,12 +54,12 @@ export type Vad = {
 
 /** How far above the noise floor the signal must rise to count as speech.
  *  The floor tracks the room, so this is a ratio, not an absolute level. */
-const TRIGGER_OVER_FLOOR = 2.6
+const TRIGGER_OVER_FLOOR = 3.4
 /** While he is speaking, demand this much more, so residual echo is ignored. */
-const GUARD_BOOST = 2.4
+const GUARD_BOOST = 3.0
 /** Falling back below trigger×this ends the segment. Hysteresis stops a single
  *  dip mid-word from cutting a sentence in half. */
-const RELEASE_RATIO = 0.6
+const RELEASE_RATIO = 0.65
 
 /** Sustained energy for this long confirms speech rather than a knock or click. */
 const START_MS = 110
@@ -131,7 +131,7 @@ export async function startVad(h: VadHandlers): Promise<Vad> {
 
   let stopped = false
   let guard = false
-  let floor = 0.01
+  let floor = 0.008
   let smoothEnergy = 0
   let threshold = 0
 
@@ -211,7 +211,7 @@ export async function startVad(h: VadHandlers): Promise<Vad> {
     if (!speaking && armedAt === 0) {
       const rate = smoothEnergy > floor ? FLOOR_UP : FLOOR_DOWN
       floor += (smoothEnergy - floor) * rate
-      floor = Math.max(floor, 0.0015)
+      floor = Math.max(floor, 0.005)
     }
 
     threshold = floor * TRIGGER_OVER_FLOOR * (guard ? GUARD_BOOST : 1)

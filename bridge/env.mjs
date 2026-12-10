@@ -23,8 +23,42 @@
  * inside the bridge leaked this machine's settings straight into them.
  */
 import { execFileSync } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const OURS = /^(JARVIS_[A-Z0-9_]+|ELEVENLABS_API_KEY)$/
+const OURS =
+  /^(JARVIS_[A-Z0-9_]+|ELEVENLABS_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|GROQ_API_KEY)$/
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
+
+function dotEnvLocal() {
+  const file = join(ROOT, '.env.local')
+  if (!existsSync(file)) return {}
+  let raw
+  try {
+    raw = readFileSync(file, 'utf8')
+  } catch {
+    return {}
+  }
+  const found = {}
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const eq = trimmed.indexOf('=')
+    if (eq <= 0) continue
+    const name = trimmed.slice(0, eq).trim()
+    if (!OURS.test(name)) continue
+    let value = trimmed.slice(eq + 1).trim()
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1)
+    }
+    if (value) found[name] = value
+  }
+  return found
+}
 
 function savedUserEnvironment() {
   if (process.platform !== 'win32') return {}
@@ -58,10 +92,14 @@ function savedUserEnvironment() {
 export function withSavedSettings(base = process.env) {
   const env = { ...base }
   const filled = []
-  for (const [name, value] of Object.entries(savedUserEnvironment())) {
-    if (env[name] === undefined || env[name] === '') {
-      env[name] = value
-      filled.push(name)
+  // .env.local takes precedence over Windows registry defaults, while explicit
+  // shell environment variables always win over both.
+  for (const source of [dotEnvLocal(), savedUserEnvironment()]) {
+    for (const [name, value] of Object.entries(source)) {
+      if (env[name] === undefined || env[name] === '') {
+        env[name] = value
+        filled.push(name)
+      }
     }
   }
   return { env, filled }

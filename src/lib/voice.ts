@@ -78,7 +78,7 @@ const WAKE_DEBOUNCE = 1500
  * indication why. Better a rare false wake than a name that does not answer.
  */
 const WAKE =
-  /\b(?:hey|hi|ok|okay|yo)?\s*(?:jarvis|jarvys|jervis|jarvis's|travis|jarviss|java's|jarv)\b(?!'s)/i
+  /\b(?:hey|hi|ok|okay|yo)?\s*(?:rika|rica|reeka|reka|ricka|riqa|reeqa|rhea|riya|rina|rika's)\b(?!'s)/i
 
 /** Everything after the wake phrase, which is usually the actual command. */
 function afterWake(text: string): string {
@@ -267,7 +267,7 @@ const norm = (s: string) =>
  * would be the single most infuriating failure this file could have.
  */
 const OVERRIDE =
-  /\b(stop|wait|jarvis|cancel|enough|quiet|hold on|shut up|never ?mind|forget it|no)\b/i
+  /\b(stop|wait|rika|rica|reeka|riqa|rhea|riya|cancel|enough|quiet|hold on|shut up|never ?mind|forget it|no)\b/i
 
 /**
  * Words too common to be evidence of anything.
@@ -424,6 +424,8 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
    */
   const pendingAudio: Blob[] = []
   let draining = false
+  let sttFailures = 0
+  let selfGuardedSegment = false
 
   /**
    * Transcripts become turns here rather than one-per-segment.
@@ -460,12 +462,17 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
       diag.idleMs = Math.round(performance.now() - t0)
       if (!res.ok) {
         diag.restarts++
+        sttFailures++
         diag.lastError = `stt ${res.status}`
         drop(`transcription failed (${res.status})`)
+        if (res.status === 401 || res.status === 403 || res.status === 503 || sttFailures >= 2) {
+          h.onError(`Speech recognition failed (${res.status}). Check your STT key or quota.`)
+        }
         return
       }
       const { text } = (await res.json()) as { text?: string }
       const said = (text ?? '').trim()
+      sttFailures = 0
       diag.lastError = ''
 
       if (!said) {
@@ -497,6 +504,14 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
         return
       }
 
+      // If she is still actively speaking/thinking in guard mode (barge-in was
+      // suppressed or didn't transition to listening), never feed the segment
+      // as a user utterance — it is almost certainly her own speaker playback.
+      if (mode === 'guard') {
+        drop('ignored during active speech (guard)')
+        return
+      }
+
       // Not a turn yet — a piece of one. The assembler decides when the thought
       // is finished, reading the words and whether the room is still noisy.
       assemble.feed(said, vad?.meter().speaking ?? false)
@@ -525,6 +540,7 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
       const mode = h.mode()
       diag.mode = mode
       diag.sessions++
+      selfGuardedSegment = false
       if (mode === 'deaf') return
       // Standing down mid-thought throws the thought away with it. Otherwise
       // held text would surface as the opening of the *next* conversation.
@@ -536,12 +552,22 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
         const since = speakingSince()
         if (since && Date.now() - since < SELF_GUARD_MS) {
           diag.selfGuarded++
+          selfGuardedSegment = true
           return
         }
         h.onSpeechStart()
       }
     },
-    onEnd: (blob) => {
+    onEnd: (blob, ms) => {
+      if (selfGuardedSegment) {
+        selfGuardedSegment = false
+        drop('self-guarded first-syllable segment')
+        return
+      }
+      if (ms > 0 && ms < 320) {
+        drop(`too short (${Math.round(ms)}ms)`)
+        return
+      }
       pendingAudio.push(blob)
       void drain()
     },

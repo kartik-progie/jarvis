@@ -75,6 +75,7 @@ const MIME = {
 
 let tray = null
 let win = null
+let termWin = null
 let bridge = null
 let origin = null
 let quitting = false
@@ -264,28 +265,51 @@ function createWindow() {
    * as a missing credential. So the only honest answer is the bridge's /stt
    * endpoint, and the only honest thing to print is that it is missing.
    */
-  win.webContents.once('did-finish-load', async () => {
-    const stt = await win.webContents
-      .executeJavaScript(`fetch('http://127.0.0.1:8787/health').then(r => r.json()).then(h => h.stt)`)
-      .catch(() => false)
-    console.log(
-      stt
-        ? '[desktop] speech in: ElevenLabs Scribe'
-        : '[desktop] no usable speech input: the bridge reports no ElevenLabs' +
-            " key, and Electron's own recogniser fails with `network`. Expect" +
-            ' the wake word to be unreliable or dead until ELEVENLABS_API_KEY' +
-            ' is set. Space-to-talk has the same problem; the HUD still works.',
-    )
+  win.webContents.once('did-finish-load', () => {
+    console.log('[desktop] input mode: always-on voice ("Rika") + Rika Terminal')
   })
 
   return win.loadURL(origin)
 }
 
+function createTerminalWindow() {
+  termWin = new BrowserWindow({
+    width: 480,
+    height: 500,
+    minWidth: 340,
+    minHeight: 280,
+    title: 'Rika',
+    backgroundColor: '#0c030a',
+    autoHideMenuBar: true,
+    show: false,
+    webPreferences: {
+      preload: join(ROOT, 'desktop', 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  })
+
+  termWin.on('close', (event) => {
+    if (quitting) return
+    event.preventDefault()
+    termWin.hide()
+  })
+
+  termWin.webContents.on('did-finish-load', () => {
+    if (termWin && !termWin.isDestroyed()) {
+      termWin.webContents.send('rika:phase', lastPhase)
+    }
+  })
+
+  return termWin.loadFile(join(ROOT, 'desktop', 'terminal.html'))
+}
+
 /** A dim reactor ring, drawn rather than shipped, so there is no asset to lose. */
 function trayIcon() {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
-    <circle cx="8" cy="8" r="6.5" fill="none" stroke="#7fd4ff" stroke-width="1.5"/>
-    <circle cx="8" cy="8" r="2" fill="#7fd4ff"/>
+    <circle cx="8" cy="8" r="6.5" fill="none" stroke="#ff6ec7" stroke-width="1.5"/>
+    <circle cx="8" cy="8" r="2" fill="#ff6ec7"/>
   </svg>`
   return nativeImage.createFromDataURL(
     `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`,
@@ -301,11 +325,21 @@ function toggleWindow() {
   }
 }
 
+function toggleTerminal() {
+  if (!termWin) return
+  if (termWin.isVisible() && termWin.isFocused()) termWin.hide()
+  else {
+    termWin.show()
+    termWin.focus()
+  }
+}
+
 function buildTray() {
   tray = new Tray(trayIcon())
   const menu = Menu.buildFromTemplate([
-    { label: 'Show JARVIS', click: () => { win?.show(); win?.focus() } },
-    { label: 'Hide', click: () => win?.hide() },
+    { label: 'Show Rika Terminal', click: () => { termWin?.show(); termWin?.focus() } },
+    { label: 'Show Rika Reactor', click: () => { win?.show(); win?.focus() } },
+    { label: 'Hide All', click: () => { win?.hide(); termWin?.hide() } },
     { type: 'separator' },
     {
       label: 'Start at login',
@@ -321,31 +355,49 @@ function buildTray() {
     { type: 'separator' },
     { label: 'Quit', click: () => { quitting = true; app.quit() } },
   ])
-  tray.setToolTip('J.A.R.V.I.S.')
+  tray.setToolTip('Rika')
   tray.setContextMenu(menu)
-  tray.on('click', toggleWindow)
+  tray.on('click', toggleTerminal)
 }
 
-/**
- * The window follows the conversation.
- *
- * The page reports its phase (see src/desktop.ts). Waking means the user just
- * said "Hey Jarvis" — that is the moment to appear, reactor already spinning.
- * Going dormant means the exchange is over, so it steps back out of the way,
- * unless the user has taken hold of the window themselves.
- */
+let lastPhase = 'dormant'
+
 function watchPhase() {
   ipcMain.on('jarvis:phase', (_event, phase) => {
-    console.log(`[face] phase: ${phase}`)
-    if (!win) return
-    // Started hidden means voice only: the window must not pop up over the
-    // user's screen on every wake — it ended up in their screenshots. The tray
-    // icon and Ctrl+Alt+J still show it on demand.
-    if (!process.argv.includes('--hidden') && (phase === 'waking' || phase === 'listening') && !win.isVisible()) {
-      win.showInactive()
+    lastPhase = String(phase || 'dormant')
+    console.log(`[face] phase: ${lastPhase}`)
+    if (termWin && !termWin.isDestroyed()) {
+      termWin.webContents.send('rika:phase', lastPhase)
     }
-    if (phase === 'dormant' && win.isVisible() && !win.isFocused()) {
-      win.hide()
+  })
+
+  ipcMain.on('rika:turns', (_event, turns) => {
+    if (termWin && !termWin.isDestroyed()) {
+      termWin.webContents.send('rika:turns', turns)
+    }
+  })
+
+  ipcMain.on('rika:error', (_event, error) => {
+    if (termWin && !termWin.isDestroyed()) {
+      termWin.webContents.send('rika:error', error)
+    }
+  })
+
+  ipcMain.on('rika:terminal-send', (_event, text) => {
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('rika:terminal-send', text)
+    }
+  })
+
+  ipcMain.on('rika:terminal-stop', () => {
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('rika:terminal-stop')
+    }
+  })
+
+  ipcMain.on('rika:terminal-pin', (_event, flag) => {
+    if (termWin && !termWin.isDestroyed()) {
+      termWin.setAlwaysOnTop(Boolean(flag))
     }
   })
 }
@@ -364,13 +416,32 @@ if (!app.requestSingleInstanceLock()) {
     origin = await serveFace()
     console.log(`[desktop] serving the face on ${origin}`)
     startBridge()
+    // Wait until the bridge HTTP/WS server is actually listening before loading
+    // the renderer, so /health and /tts never race against bridge startup.
+    for (let i = 0; i < 40; i++) {
+      try {
+        const r = await fetch('http://127.0.0.1:8787/health')
+        if (r.ok) break
+      } catch {
+        // still starting
+      }
+      await new Promise((r) => setTimeout(r, 200))
+    }
     watchPhase()
     await createWindow()
+    await createTerminalWindow()
     buildTray()
     globalShortcut.register('Control+Alt+J', toggleWindow)
+    globalShortcut.register('Control+Alt+R', toggleTerminal)
     // Launched by the login item, or by hand with --hidden: stay out of sight.
-    if (!process.argv.includes('--hidden')) win.show()
-    console.log('[desktop] ready — tray icon, Ctrl+Alt+J, or say "Hey Jarvis"')
+    // Otherwise show ONLY the compact Rika Terminal window (reactor stays
+    // hidden in the background driving the bridge & voice engine).
+    if (!process.argv.includes('--hidden')) {
+      termWin.show()
+      termWin.moveTop()
+      termWin.focus()
+    }
+    console.log(`[desktop] ready — Rika Terminal visible=${termWin.isVisible()} (Ctrl+Alt+R)`)
   })
 
   app.on('window-all-closed', () => {}) // tray app: outliving its window is the point
