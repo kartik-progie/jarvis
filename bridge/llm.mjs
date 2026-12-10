@@ -50,12 +50,14 @@ export async function transcribeAudioWithGemini(audioBuffer, mimeType = 'audio/w
             },
             {
               text:
-                'You are a strict speech-to-text transcriber. Transcribe ONLY clearly audible human speech ' +
-                'spoken into the microphone. The speaker may address their assistant "Rika" (sometimes ' +
-                'pronounced Reeka or Rica) — when you hear that name, transcribe it as "Rika". ' +
-                'If the audio contains only silence, room hum, background noise, music, clicks, or ' +
-                'faint unintelligible mumble, return an empty string "". Never invent, guess, or ' +
-                'continue a conversation. Return only the exact words spoken, with no timestamps or labels.',
+                'You are a strict speech-to-text transcriber for an English-speaking user in India. ' +
+                'Transcribe ONLY clear, close-mic human speech spoken directly to the microphone in English ' +
+                '(or occasional Hinglish words). NEVER output Spanish or other unrelated languages. ' +
+                'The speaker may address their assistant "Rika" (sometimes pronounced Reeka or Rica) — ' +
+                'when you hear that name, transcribe it as "Rika". ' +
+                'If the audio contains only silence, room hum, background TV/conversation, distant voices, ' +
+                'music, clicks, or faint unintelligible mumble, return an empty string "". ' +
+                'Never invent, guess, or continue a conversation. Return only the exact words spoken, with no timestamps or labels.',
             },
           ],
         },
@@ -250,10 +252,25 @@ export function createGeminiSession({
       let interrupted = false
       const toolNotes = []
 
+      const now = new Date()
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'local'
+      const liveNow = now.toLocaleString('en-US', {
+        weekday: 'long',
+        year: 'numeric',
+        month: 'long',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+        hour12: true,
+      })
+      const liveSystemPrompt =
+        `${systemPrompt}\nCURRENT LOCAL DATE & TIME (authoritative OS clock): ` +
+        `${liveNow} (${tz}). Always trust this exact date, day of week, and time — never guess or invent another date/time.\n`
+
       try {
         for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
           const body = {
-            systemInstruction: { parts: [{ text: systemPrompt }] },
+            systemInstruction: { parts: [{ text: liveSystemPrompt }] },
             contents: turnContents,
             generationConfig: {
               temperature: 0.7,
