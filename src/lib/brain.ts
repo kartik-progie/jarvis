@@ -100,6 +100,12 @@ export function interrupt(): void {
   cancel()
 }
 
+/** Inform the active brain backend whether the microphone is on or off. */
+export function setInputMode(micEnabled: boolean): void {
+  if (usingBridge) bridge.setInputMode(micEnabled)
+  else direct.setInputMode(micEnabled)
+}
+
 /**
  * Whether the brain is reachable right now.
  *

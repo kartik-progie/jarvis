@@ -20,9 +20,19 @@ import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts'
 import { query } from '@anthropic-ai/claude-agent-sdk'
 import {
   createGeminiSession,
+  createOpenAICompatSession,
+  deepseekKey,
+  deepseekModel,
   geminiKey,
   geminiModel,
+  geminiSttModel,
+  groqKey,
+  groqModel,
+  groqSttModel,
+  openrouterKey,
+  openrouterModel,
   transcribeAudioWithGemini,
+  transcribeAudioWithGroq,
 } from './llm.mjs'
 import { displayServer } from './panels.mjs'
 import { uiServer } from './ui.mjs'
@@ -949,8 +959,8 @@ const handleRequest = async (req, res) => {
   if (req.method === 'GET' && req.url === '/health') {
     // The browser reads this once at boot to decide which voice engine to use.
     // TTS uses free, unlimited Microsoft Edge Neural voices (no API key needed);
-    // STT uses ElevenLabs Scribe if configured, or Gemini audio transcription.
-    const hasStt = Boolean(elevenKey() || geminiKey())
+    // STT uses Groq Whisper if configured, else ElevenLabs Scribe, else Gemini STT.
+    const hasStt = Boolean(groqKey() || elevenKey() || geminiKey())
     res.writeHead(200, { ...cors, 'content-type': 'application/json' })
     return res.end(JSON.stringify({ ok: true, tts: true, stt: hasStt }))
   }
@@ -1160,9 +1170,10 @@ const handleRequest = async (req, res) => {
   // speaking at all is done locally with voice-activity detection, which never
   // touches this endpoint; this is only for the words.
   if (req.method === 'POST' && req.url === '/stt') {
+    const qKey = groqKey()
     const eKey = elevenKey()
     const gKey = geminiKey()
-    if (!eKey && !gKey) {
+    if (!qKey && !eKey && !gKey) {
       res.writeHead(503, cors)
       return res.end('no speech-to-text key configured')
     }
@@ -1195,6 +1206,22 @@ const handleRequest = async (req, res) => {
 
     try {
       const audio = Buffer.concat(chunks)
+
+      // 1. Prefer Groq Whisper (free tier, ~200ms, minimal hallucinations).
+      if (qKey) {
+        try {
+          const transcript = await transcribeAudioWithGroq(audio, type)
+          res.writeHead(200, { ...cors, 'content-type': 'application/json' })
+          return res.end(JSON.stringify({ text: transcript }))
+        } catch (err) {
+          if (!eKey && !gKey) throw err
+          console.warn(
+            `[jarvis] Groq STT failed (${err?.message ?? err}), falling back to next STT engine`,
+          )
+        }
+      }
+
+      // 2. ElevenLabs Scribe (if configured and healthy).
       if (eKey && !elevenSttBroken) {
         // The filename extension is the only hint Scribe gets about the codec, so
         // derive it from the content-type the MediaRecorder reported rather than
@@ -1313,17 +1340,31 @@ if (!LOOPBACK) {
     `[jarvis] WARNING: listening on ${HOST}, not loopback — other machines on this network can reach the bridge`,
   )
 }
-const sttLabel = elevenKey()
-  ? 'ElevenLabs Scribe'
-  : geminiKey()
-    ? `Gemini STT (${geminiModel()})`
-    : 'browser speech'
+const sttLabel = groqKey()
+  ? `Groq Whisper (${groqSttModel()})`
+  : elevenKey()
+    ? 'ElevenLabs Scribe'
+    : geminiKey()
+      ? `Gemini STT (${geminiSttModel()})`
+      : 'browser speech'
 console.log(
   `[jarvis] speech TTS via Edge Neural (${EDGE_VOICE}) · STT via ${sttLabel}`,
 )
 if (LLM_PROVIDER === 'gemini') {
   console.log(
     `[jarvis] brain Gemini (${geminiModel()}) · ${geminiKey() ? 'API key loaded' : 'MISSING GEMINI_API_KEY in .env.local'}`,
+  )
+} else if (LLM_PROVIDER === 'groq') {
+  console.log(
+    `[jarvis] brain Groq (${groqModel()}) · ${groqKey() ? 'API key loaded' : 'MISSING GROQ_API_KEY in .env.local'}`,
+  )
+} else if (LLM_PROVIDER === 'openrouter') {
+  console.log(
+    `[jarvis] brain OpenRouter (${openrouterModel()}) · ${openrouterKey() ? 'API key loaded' : 'MISSING OPENROUTER_API_KEY in .env.local'}`,
+  )
+} else if (LLM_PROVIDER === 'deepseek') {
+  console.log(
+    `[jarvis] brain DeepSeek (${deepseekModel()}) · ${deepseekKey() ? 'API key loaded' : 'MISSING DEEPSEEK_API_KEY in .env.local'}`,
   )
 } else {
   console.log(`[jarvis] model ${MODEL} · effort ${EFFORT}`)
@@ -1370,14 +1411,23 @@ const RESULT_FAILURES = {
 wss.on('connection', (socket) => {
   console.log('[jarvis] client connected')
 
-  if (LLM_PROVIDER === 'gemini') {
+  const DIRECT_PROVIDERS = new Set(['gemini', 'groq', 'openrouter', 'deepseek'])
+  if (DIRECT_PROVIDERS.has(LLM_PROVIDER)) {
     const send = (msg) => {
       if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(msg))
     }
     const systemToolkit = DISABLED.has('system') ? null : createSystemToolkit()
     const frictionToolkit = DISABLED.has('friction') ? null : createFrictionToolkit()
     const emailToolkit = DISABLED.has('email') ? null : createEmailToolkit()
-    const readyServers = ['Gemini']
+    const providerLabel =
+      LLM_PROVIDER === 'groq'
+        ? 'Groq'
+        : LLM_PROVIDER === 'openrouter'
+          ? 'OpenRouter'
+          : LLM_PROVIDER === 'deepseek'
+            ? 'DeepSeek'
+            : 'Gemini'
+    const readyServers = [providerLabel]
     if (systemToolkit) readyServers.push('jarvis_system')
     if (frictionToolkit) readyServers.push('jarvis_friction')
     if (emailToolkit) readyServers.push('jarvis_email')
@@ -1418,11 +1468,13 @@ wss.on('connection', (socket) => {
     ].join('')
 
     let answering = null
+    let micEnabled = true
     const sendTurn = (payload) => send({ ...payload, ask: answering })
 
-    const gemini = createGeminiSession({
+    const sessionOpts = {
       systemPrompt: geminiPrompt,
       tools: geminiTools,
+      getInputMode: () => ({ micEnabled }),
       onToolCall: async (name, args) => {
         if (name === 'confirm_action') {
           const verdict = claimConsent(args?.said)
@@ -1476,7 +1528,11 @@ wss.on('connection', (socket) => {
         console.log(`[jarvis] gemini tool ${name} -> run`)
         return spec.execute(args)
       },
-    })
+    }
+    const gemini =
+      LLM_PROVIDER === 'gemini'
+        ? createGeminiSession(sessionOpts)
+        : createOpenAICompatSession({ provider: LLM_PROVIDER, ...sessionOpts })
 
     let queue = Promise.resolve()
     let turnSeq = 0
@@ -1492,6 +1548,14 @@ wss.on('connection', (socket) => {
       if (msg.type === 'interrupt') {
         turnSeq++
         gemini.interrupt()
+        return
+      }
+
+      if (msg.type === 'input_mode' && typeof msg.micEnabled === 'boolean') {
+        micEnabled = msg.micEnabled
+        console.log(
+          `[jarvis] input mode: microphone ${micEnabled ? 'ON (voice + text)' : 'OFF (text-only)'}`,
+        )
         return
       }
 
@@ -1576,6 +1640,8 @@ wss.on('connection', (socket) => {
    * listener over there has already heard.
    */
   let answering = null
+  let micEnabled = true
+  let micModeDirty = false
   const sendTurn = (msg) => send({ ...msg, ask: answering })
 
   /**
@@ -1967,6 +2033,17 @@ wss.on('connection', (socket) => {
       return
     }
 
+    if (msg.type === 'input_mode' && typeof msg.micEnabled === 'boolean') {
+      if (micEnabled !== msg.micEnabled) {
+        micEnabled = msg.micEnabled
+        micModeDirty = true
+      }
+      console.log(
+        `[jarvis] input mode: microphone ${micEnabled ? 'ON (voice + text)' : 'OFF (text-only)'}`,
+      )
+      return
+    }
+
     if (msg.type === 'ask' && typeof msg.text === 'string') {
       /**
        * Queued behind any interrupt that is still settling.
@@ -1981,18 +2058,27 @@ wss.on('connection', (socket) => {
        * Waiting costs nothing when nothing is interrupting — the chain is an
        * already-resolved promise — and removes the cross-talk when there is.
        */
-      const text = msg.text
+      const rawText = msg.text
       const id = typeof msg.id === 'string' ? msg.id : null
       // Their own words are the only thing that can release a held action.
-      noteUserUtterance(text)
+      noteUserUtterance(rawText)
+      let deliveredText = rawText
+      if (!micEnabled) {
+        deliveredText =
+          `[Input mode: Microphone is OFF — text-only mode, no sound/voice inputs will be received. Reply assuming typed text only.]\n${rawText}`
+        micModeDirty = false
+      } else if (micModeDirty) {
+        deliveredText = `[Input mode: Microphone is back ON — voice and text inputs active.]\n${rawText}`
+        micModeDirty = false
+      }
       void settling.then(() => {
         answering = id
         if (deliver) {
           const resolve = deliver
           deliver = null
-          resolve(text)
+          resolve(deliveredText)
         } else {
-          inbox.push(text)
+          inbox.push(deliveredText)
         }
       })
     }

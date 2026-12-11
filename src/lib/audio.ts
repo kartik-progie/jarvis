@@ -35,6 +35,34 @@ export async function startAnalyser(): Promise<void> {
   buf = new Uint8Array(analyser.frequencyBinCount)
 }
 
+/**
+ * Fully release the microphone stream and tear down the analyser.
+ * Stops every MediaStreamTrack so the OS mic indicator turns off and
+ * zero audio is captured while muted.
+ */
+export function releaseMic(): void {
+  if (stream) {
+    for (const track of stream.getTracks()) {
+      try {
+        track.stop()
+      } catch {
+        /* ignore */
+      }
+    }
+    stream = null
+  }
+  if (ctx) {
+    try {
+      void ctx.close()
+    } catch {
+      /* ignore */
+    }
+    ctx = null
+  }
+  analyser = null
+  buf = null
+}
+
 /** 0..1 loudness. Returns 0 before the analyser is up. */
 export function micLevel(): number {
   if (!analyser || !buf) return 0

@@ -26,6 +26,7 @@ import {
   ask,
   warm,
   interrupt,
+  setInputMode,
   watchServers,
   watchPanels,
   watchBlades,
@@ -36,7 +37,7 @@ import {
   usingBridge,
   type Msg,
 } from './lib/brain'
-import { startAnalyser, micLevel } from './lib/audio'
+import { startAnalyser, releaseMic, micLevel } from './lib/audio'
 import { probeCapabilities } from './lib/capabilities'
 import { env } from './config'
 
@@ -95,6 +96,7 @@ export default function App() {
   const stopFillersRef = useRef<(() => void) | null>(null)
   const idleTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const voicePoll = useRef<ReturnType<typeof setInterval> | null>(null)
+  const micSeq = useRef(0)
 
   // -- helpers --------------------------------------------------------------
 
@@ -290,9 +292,14 @@ export default function App() {
         music.duck(false)
         store.getState().setActiveTool(null)
         music.working(false)
-        // Stay open. Having to say his name again to add one more sentence is
-        // the difference between a conversation and a vending machine.
-        listen(FOLLOW_UP_MS)
+        // Stay open when the microphone is on; in text-only mode drop straight
+        // back to dormant without chiming or opening the mic.
+        if (store.getState().micEnabled) {
+          listen(FOLLOW_UP_MS)
+        } else {
+          store.getState().setCaption('')
+          store.getState().setPhase('dormant')
+        }
       }
     }
   }
@@ -301,6 +308,7 @@ export default function App() {
 
   /** What the voice loop should do with what it hears, derived from phase. */
   const mode = (): VoiceMode => {
+    if (!store.getState().micEnabled) return 'deaf'
     switch (store.getState().phase) {
       case 'offline':
       case 'boot':
@@ -410,6 +418,63 @@ export default function App() {
       interrupt()
     }
     void respond(said)
+  }
+
+  /**
+   * Turn the microphone completely OFF or back ON.
+   * Turning it off stops the voice loop and releases the underlying
+   * MediaStream tracks so zero room audio is captured and the OS mic
+   * indicator turns off, and notifies the brain so Rika knows she is
+   * receiving text-only input.
+   */
+  const setMic = async (enabled: boolean) => {
+    const seq = ++micSeq.current
+    const s = store.getState()
+    s.setMicEnabled(enabled)
+    setInputMode(enabled)
+
+    if (!enabled) {
+      voice.current?.stop()
+      voice.current = null
+      releaseMic()
+      const curPhase = store.getState().phase
+      if (curPhase === 'listening' || curPhase === 'waking') {
+        clearIdle()
+        store.getState().setCaption('')
+        store.getState().setPhase('dormant')
+      }
+      console.log('[jarvis] microphone OFF (text-only mode)')
+      return
+    }
+
+    console.log('[jarvis] microphone ON (voice + text mode)')
+    const curPhase = store.getState().phase
+    if (curPhase === 'offline' || curPhase === 'boot') return
+
+    try {
+      await startAnalyser()
+    } catch {
+      console.warn('[jarvis] no microphone stream for analyser on mic re-enable')
+    }
+    if (seq !== micSeq.current || !store.getState().micEnabled) return
+
+    if (!voice.current) {
+      const nextVoice = await startVoice({
+        mode,
+        onWake,
+        onSpeechStart,
+        onPartial,
+        onUtterance,
+        onError: onVoiceError,
+      })
+      if (seq !== micSeq.current || !store.getState().micEnabled) {
+        nextVoice.stop()
+        releaseMic()
+        return
+      }
+      voice.current = nextVoice
+      voice.current.syncGuard?.()
+    }
   }
 
   // -- power on -------------------------------------------------------------
@@ -554,7 +619,7 @@ export default function App() {
         // never permanently traps the app on the broken Electron Web Speech API.
         void probeCapabilities().then(async (c) => {
           store.getState().setVoice(currentVoiceName())
-          if (c.stt && voiceDiag.engine === 'browser' && voice.current) {
+          if (c.stt && voiceDiag.engine === 'browser' && voice.current && store.getState().micEnabled) {
             voice.current.stop()
             voice.current = await startVoice({
               mode,
@@ -599,34 +664,43 @@ export default function App() {
     await warming
     store.getState().setConnected(connectedLabels())
 
-    // The analyser is what makes the reactor pulse with your voice. It needs a
-    // getUserMedia stream; speech recognition does not, and gets its own. So a
-    // failure here costs the animation and nothing else — saying "voice input
-    // is unavailable" was both alarming and untrue.
-    try {
-      await startAnalyser()
-    } catch {
-      console.warn(
-        '[jarvis] no microphone stream — the reactor will not pulse with your ' +
-          'voice. Speech recognition is unaffected.',
-      )
-    }
-
     // Ask the bridge which speech engines exist before the loop starts, so the
     // first turn uses /stt when a key is present and the browser fallback when
     // it is not — no flag, no reload.
     await probeCapabilities()
     store.getState().setVoice(currentVoiceName())
+    setInputMode(store.getState().micEnabled)
 
-    // One voice loop, started once, running until the page closes.
-    voice.current = await startVoice({
-      mode,
-      onWake,
-      onSpeechStart,
-      onPartial,
-      onUtterance,
-      onError: onVoiceError,
-    })
+    if (store.getState().micEnabled) {
+      // The analyser is what makes the reactor pulse with your voice. It needs a
+      // getUserMedia stream; speech recognition does not, and gets its own. So a
+      // failure here costs the animation and nothing else — saying "voice input
+      // is unavailable" was both alarming and untrue.
+      try {
+        await startAnalyser()
+      } catch {
+        console.warn(
+          '[jarvis] no microphone stream — the reactor will not pulse with your ' +
+            'voice. Speech recognition is unaffected.',
+        )
+      }
+
+      // One voice loop, started once, running until the page closes (or muted).
+      const bootedVoice = await startVoice({
+        mode,
+        onWake,
+        onSpeechStart,
+        onPartial,
+        onUtterance,
+        onError: onVoiceError,
+      })
+      if (store.getState().micEnabled) {
+        voice.current = bootedVoice
+      } else {
+        bootedVoice.stop()
+        releaseMic()
+      }
+    }
 
     // Speak Rika's boot intro while still in 'boot' (deaf) mode so she never
     // wakes herself up on her own greeting. Cap wait at 5s so a slow TTS never
@@ -660,6 +734,7 @@ export default function App() {
         jarvisDesktop?: {
           onTerminalSend?: (cb: (text: string) => void) => () => void
           onTerminalStop?: (cb: () => void) => () => void
+          onTerminalMic?: (cb: (enabled: boolean) => void) => () => void
         }
       }
     ).jarvisDesktop
@@ -667,6 +742,9 @@ export default function App() {
     const offSend = desktop?.onTerminalSend?.((text) => onTextSubmit(text))
     const offStop = desktop?.onTerminalStop?.(() => {
       if (store.getState().phase !== 'offline') goDormant()
+    })
+    const offMic = desktop?.onTerminalMic?.((enabled) => {
+      void setMic(enabled)
     })
 
     if (desktop && !autoBooted.current && store.getState().phase === 'offline') {
@@ -677,6 +755,7 @@ export default function App() {
     return () => {
       offSend?.()
       offStop?.()
+      offMic?.()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -793,6 +872,13 @@ export default function App() {
         return
       }
 
+      // M toggles the microphone on/off (text-only mode).
+      if (e.key === 'm' && !e.repeat && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault()
+        void setMic(!store.getState().micEnabled)
+        return
+      }
+
       // Escape stands the whole thing down — the one thing the old build had
       // no key for at all.
       if (e.key === 'Escape') {
@@ -811,6 +897,8 @@ export default function App() {
         void powerOn()
       } else if (phase === 'boot') {
         /* ignore — the boot sequence owns the phase until it finishes */
+      } else if (!store.getState().micEnabled) {
+        /* mic is off — text-only mode */
       } else if (
         phase === 'thinking' ||
         phase === 'tooling' ||

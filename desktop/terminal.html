@@ -173,6 +173,32 @@
         color: var(--text);
       }
 
+      .btn.mic-on {
+        border-color: rgba(75, 232, 255, 0.5);
+        color: #7eeeff;
+        background: rgba(75, 232, 255, 0.1);
+      }
+
+      .btn.mic-off {
+        border-color: rgba(255, 107, 129, 0.65);
+        color: #ff8fa3;
+        background: rgba(255, 107, 129, 0.18);
+      }
+
+      .mode-bar {
+        display: none;
+        padding: 5px 12px;
+        background: rgba(255, 107, 129, 0.12);
+        border-bottom: 1px solid rgba(255, 107, 129, 0.35);
+        color: #ff9eb0;
+        font-size: 11px;
+        letter-spacing: 0.04em;
+      }
+
+      .mode-bar.show {
+        display: block;
+      }
+
       .log {
         flex: 1;
         overflow-y: auto;
@@ -281,9 +307,20 @@
           </span>
         </div>
         <div class="bar-right">
+          <button
+            class="btn mic-on"
+            id="micBtn"
+            title="Turn microphone on/off (/mic, /mute, /unmute)"
+          >
+            MIC ON
+          </button>
           <button class="btn" id="pinBtn" title="Toggle always on top">PIN</button>
           <button class="btn" id="stopBtn" title="Stop speaking (Esc)">STOP</button>
         </div>
+      </div>
+
+      <div class="mode-bar" id="modeBar">
+        MIC OFF · TEXT-ONLY MODE — Rika knows she will only receive typed text (no sound input).
       </div>
 
       <div class="log" id="log">
@@ -313,10 +350,41 @@
       const statusEl = document.getElementById('status')
       const statusTextEl = document.getElementById('statusText')
       const errBar = document.getElementById('errBar')
+      const modeBar = document.getElementById('modeBar')
+      const micBtn = document.getElementById('micBtn')
       const pinBtn = document.getElementById('pinBtn')
       const stopBtn = document.getElementById('stopBtn')
 
       let pinned = false
+      let micEnabled = true
+      let currentPhase = 'dormant'
+
+      function renderStatus() {
+        const key = String(currentPhase || 'dormant').toLowerCase()
+        statusEl.dataset.phase = key
+        if (key === 'dormant' && !micEnabled) {
+          statusTextEl.textContent = 'TEXT ONLY'
+        } else {
+          statusTextEl.textContent = PHASE_LABELS[key] || key.toUpperCase()
+        }
+      }
+
+      function renderMic(enabled) {
+        micEnabled = Boolean(enabled)
+        micBtn.textContent = micEnabled ? 'MIC ON' : 'MIC OFF'
+        micBtn.classList.toggle('mic-on', micEnabled)
+        micBtn.classList.toggle('mic-off', !micEnabled)
+        modeBar.classList.toggle('show', !micEnabled)
+        inputEl.placeholder = micEnabled
+          ? 'Message Rika... (or /mic off)'
+          : 'Mic off — text-only mode. Message Rika... (or /mic on)'
+        renderStatus()
+      }
+
+      function setMic(enabled) {
+        renderMic(enabled)
+        api?.setMic(enabled)
+      }
 
       function renderTurns(turns) {
         if (!Array.isArray(turns) || turns.length === 0) return
@@ -342,6 +410,21 @@
         const text = inputEl.value.trim()
         if (!text) return
         inputEl.value = ''
+
+        const cmd = text.toLowerCase()
+        if (cmd === '/mic off' || cmd === '/mute') {
+          setMic(false)
+          return
+        }
+        if (cmd === '/mic on' || cmd === '/unmute') {
+          setMic(true)
+          return
+        }
+        if (cmd === '/mic' || cmd === '/mic toggle') {
+          setMic(!micEnabled)
+          return
+        }
+
         api?.send(text)
       })
 
@@ -349,6 +432,11 @@
         if (e.key === 'Escape') {
           api?.stop()
         }
+      })
+
+      micBtn.addEventListener('click', () => {
+        setMic(!micEnabled)
+        inputEl.focus()
       })
 
       pinBtn.addEventListener('click', () => {
@@ -375,10 +463,13 @@
       }
 
       api?.onPhase((phase) => {
-        const key = String(phase || 'dormant').toLowerCase()
-        statusEl.dataset.phase = key
-        statusTextEl.textContent = PHASE_LABELS[key] || key.toUpperCase()
+        currentPhase = String(phase || 'dormant').toLowerCase()
+        renderStatus()
       })
+      api?.onMic((enabled) => {
+        renderMic(enabled)
+      })
+      renderMic(true)
       api?.onError((err) => {
         if (err) {
           errBar.textContent = 'err > ' + err

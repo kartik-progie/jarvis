@@ -42,6 +42,7 @@ let askSeq = 0
 
 let socket: WebSocket | null = null
 let connecting: Promise<WebSocket> | null = null
+let desiredMicEnabled = true
 
 /** Server names reported by the bridge, for the HUD readout. */
 let servers: string[] = []
@@ -247,6 +248,7 @@ function connect(): Promise<WebSocket> {
       socket = ws
       attempt = 0
       dispatch(ws)
+      ws.send(JSON.stringify({ type: 'input_mode', micEnabled: desiredMicEnabled }))
       settle(null)
       onConnection?.(everConnected ? 'reconnected' : 'open')
       everConnected = true
@@ -495,6 +497,18 @@ export function cancel(): void {
 /** The older name for `cancel()`. */
 export function interrupt(): void {
   cancel()
+}
+
+/**
+ * Tell the bridge whether the microphone is on or off so Rika always knows
+ * when she is in text-only mode (no voice/sound inputs). Re-sent automatically
+ * on socket reconnect.
+ */
+export function setInputMode(micEnabled: boolean): void {
+  desiredMicEnabled = Boolean(micEnabled)
+  if (socket?.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify({ type: 'input_mode', micEnabled: desiredMicEnabled }))
+  }
 }
 
 /** `mcp__higgsfield__generate_image` -> `higgsfield · generate image` */

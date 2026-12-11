@@ -363,6 +363,7 @@ function createTerminalWindow() {
   termWin.webContents.on('did-finish-load', () => {
     if (termWin && !termWin.isDestroyed()) {
       termWin.webContents.send('rika:phase', lastPhase)
+      termWin.webContents.send('rika:mic', lastMicEnabled)
       if (lastTurns.length) termWin.webContents.send('rika:turns', lastTurns)
       if (lastError) termWin.webContents.send('rika:error', lastError)
     }
@@ -400,13 +401,30 @@ function toggleTerminal() {
   }
 }
 
-function buildTray() {
-  tray = new Tray(trayIcon())
+function setMicFromShell(enabled) {
+  lastMicEnabled = Boolean(enabled)
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('rika:terminal-mic', lastMicEnabled)
+  }
+  if (termWin && !termWin.isDestroyed()) {
+    termWin.webContents.send('rika:mic', lastMicEnabled)
+  }
+  refreshTrayMenu()
+}
+
+function refreshTrayMenu() {
+  if (!tray) return
   const menu = Menu.buildFromTemplate([
     { label: 'Show Rika Terminal', click: () => { termWin?.show(); termWin?.focus() } },
     { label: 'Show Rika Reactor', click: () => { win?.show(); win?.focus() } },
     { label: 'Hide All', click: () => { win?.hide(); termWin?.hide() } },
     { type: 'separator' },
+    {
+      label: 'Microphone',
+      type: 'checkbox',
+      checked: lastMicEnabled,
+      click: (item) => setMicFromShell(item.checked),
+    },
     {
       label: 'Start at login',
       type: 'checkbox',
@@ -425,14 +443,20 @@ function buildTray() {
     { type: 'separator' },
     { label: 'Quit', click: () => { quitting = true; app.quit() } },
   ])
-  tray.setToolTip('Rika')
   tray.setContextMenu(menu)
+}
+
+function buildTray() {
+  tray = new Tray(trayIcon())
+  refreshTrayMenu()
+  tray.setToolTip('Rika')
   tray.on('click', toggleTerminal)
 }
 
 let lastPhase = 'dormant'
 let lastTurns = []
 let lastError = null
+let lastMicEnabled = true
 
 function watchPhase() {
   ipcMain.on('jarvis:phase', (_event, phase) => {
@@ -457,6 +481,15 @@ function watchPhase() {
     }
   })
 
+  ipcMain.on('rika:mic', (_event, enabled) => {
+    lastMicEnabled = Boolean(enabled)
+    console.log(`[face] mic: ${lastMicEnabled ? 'on' : 'off'}`)
+    if (termWin && !termWin.isDestroyed()) {
+      termWin.webContents.send('rika:mic', lastMicEnabled)
+    }
+    refreshTrayMenu()
+  })
+
   ipcMain.on('rika:terminal-send', (_event, text) => {
     if (win && !win.isDestroyed()) {
       win.webContents.send('rika:terminal-send', text)
@@ -467,6 +500,10 @@ function watchPhase() {
     if (win && !win.isDestroyed()) {
       win.webContents.send('rika:terminal-stop')
     }
+  })
+
+  ipcMain.on('rika:terminal-mic', (_event, enabled) => {
+    setMicFromShell(enabled)
   })
 
   ipcMain.on('rika:terminal-pin', (_event, flag) => {

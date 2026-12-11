@@ -8,6 +8,7 @@ type DesktopShell = {
   phase: (phase: Phase) => void
   turns?: (turns: Turn[]) => void
   error?: (error: string | null) => void
+  mic?: (enabled: boolean) => void
 }
 
 export function reportPhaseToDesktop() {
@@ -17,8 +18,9 @@ export function reportPhaseToDesktop() {
   let lastPhase: Phase | null = null
   let lastTurns: Turn[] | null = null
   let lastError: string | null | undefined = undefined
+  let lastMic: boolean | null = null
 
-  const push = (phase: Phase, turns: Turn[], error: string | null) => {
+  const push = (phase: Phase, turns: Turn[], error: string | null, micEnabled: boolean) => {
     if (phase !== lastPhase) {
       lastPhase = phase
       shell.phase(phase)
@@ -31,9 +33,13 @@ export function reportPhaseToDesktop() {
       lastError = error
       shell.error?.(error)
     }
+    if (micEnabled !== lastMic) {
+      lastMic = micEnabled
+      shell.mic?.(micEnabled)
+    }
   }
 
   const init = useStore.getState()
-  push(init.phase, init.turns, init.error)
-  useStore.subscribe((state) => push(state.phase, state.turns, state.error))
+  push(init.phase, init.turns, init.error, init.micEnabled)
+  useStore.subscribe((state) => push(state.phase, state.turns, state.error, state.micEnabled))
 }

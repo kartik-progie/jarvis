@@ -28,7 +28,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const OURS =
-  /^(JARVIS_[A-Z0-9_]+|ELEVENLABS_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|GROQ_API_KEY)$/
+  /^(JARVIS_[A-Z0-9_]+|ELEVENLABS_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|GROQ_API_KEY|OPENROUTER_API_KEY|DEEPSEEK_API_KEY)$/
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 
 function dotEnvLocal() {

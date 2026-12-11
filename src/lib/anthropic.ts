@@ -26,6 +26,11 @@ export type AskHandlers = {
  *  and kept billing, into a browser nobody was listening to. */
 let active: ReturnType<typeof client.beta.messages.stream> | null = null
 let cancelled = false
+let directMicEnabled = true
+
+export function setInputMode(micEnabled: boolean): void {
+  directMicEnabled = Boolean(micEnabled)
+}
 
 /**
  * A server-side tool loop that runs long enough gets paused rather than
@@ -57,10 +62,14 @@ export async function ask(
   const betas = ['mcp-client-2025-11-20']
   if (FAST_MODE) betas.push('fast-mode-2026-02-01')
 
+  const inputModeNote = directMicEnabled
+    ? '\nINPUT MODE: MICROPHONE IS ON (VOICE + TEXT). The user can speak via microphone or type in Rika Terminal.'
+    : '\nINPUT MODE: MICROPHONE IS OFF (TEXT-ONLY MODE). The user muted their microphone and is sending typed text only — no voice or sound inputs will arrive until they turn the mic back on. Never ask them to speak aloud; refer to typing or replying in text instead.'
+
   const params = {
     model: MODEL,
     max_tokens: 4096,
-    system: SYSTEM_PROMPT,
+    system: SYSTEM_PROMPT + inputModeNote,
     betas,
     ...(FAST_MODE ? { speed: 'fast' as const } : {}),
     // Thinking stays on at low effort. Disabling it entirely on Opus 5 can make

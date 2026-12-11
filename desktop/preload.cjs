@@ -33,6 +33,9 @@ contextBridge.exposeInMainWorld('jarvisDesktop', {
   error: (error) => {
     ipcRenderer.send('rika:error', typeof error === 'string' ? error : null)
   },
+  mic: (enabled) => {
+    ipcRenderer.send('rika:mic', Boolean(enabled))
+  },
   onTerminalSend: (cb) => {
     const handler = (_event, text) => {
       if (typeof text === 'string') cb(text)
@@ -45,6 +48,11 @@ contextBridge.exposeInMainWorld('jarvisDesktop', {
     ipcRenderer.on('rika:terminal-stop', handler)
     return () => ipcRenderer.removeListener('rika:terminal-stop', handler)
   },
+  onTerminalMic: (cb) => {
+    const handler = (_event, enabled) => cb(Boolean(enabled))
+    ipcRenderer.on('rika:terminal-mic', handler)
+    return () => ipcRenderer.removeListener('rika:terminal-mic', handler)
+  },
 })
 
 // Compact Rika Terminal window API
@@ -56,6 +64,9 @@ contextBridge.exposeInMainWorld('rikaTerminal', {
   },
   stop: () => {
     ipcRenderer.send('rika:terminal-stop')
+  },
+  setMic: (enabled) => {
+    ipcRenderer.send('rika:terminal-mic', Boolean(enabled))
   },
   setAlwaysOnTop: (flag) => {
     ipcRenderer.send('rika:terminal-pin', Boolean(flag))
@@ -74,5 +85,10 @@ contextBridge.exposeInMainWorld('rikaTerminal', {
     const handler = (_event, error) => cb(error)
     ipcRenderer.on('rika:error', handler)
     return () => ipcRenderer.removeListener('rika:error', handler)
+  },
+  onMic: (cb) => {
+    const handler = (_event, enabled) => cb(Boolean(enabled))
+    ipcRenderer.on('rika:mic', handler)
+    return () => ipcRenderer.removeListener('rika:mic', handler)
   },
 })

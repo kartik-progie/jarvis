@@ -158,6 +158,7 @@ export function Hud() {
   const bootNote = useStore((s) => s.bootNote)
   const gestures = useStore((s) => s.gestures)
   const looking = useStore((s) => s.looking)
+  const micEnabled = useStore((s) => s.micEnabled)
   const ui = useStore((s) => s.ui)
 
   // accentFor folds JARVIS's overrides in over the phase colour, so one
@@ -202,7 +203,11 @@ export function Hud() {
                 the right thing to show during boot — as a general fallback a
                 note that never got cleared (a stuck 'voice 97%') sits over
                 LISTENING and PROCESSING for the rest of the session. */}
-            {phase === 'boot' && bootNote ? bootNote : statusText[phase]}
+            {phase === 'boot' && bootNote
+              ? bootNote
+              : phase === 'dormant' && !micEnabled
+                ? 'TEXT ONLY · MIC OFF'
+                : statusText[phase]}
           </span>
         </div>
       </header>
@@ -312,7 +317,7 @@ export function Hud() {
 
       <footer className="hud-bottom">
         <span className="hint">
-          type in <b>Rika Terminal</b> · <kbd>Ctrl+Alt+R</kbd> terminal · <kbd>Ctrl+Alt+J</kbd> reactor · <kbd>T</kbd> test voice
+          type in <b>Rika Terminal</b> · <kbd>Ctrl+Alt+R</kbd> terminal · <kbd>Ctrl+Alt+J</kbd> reactor · <kbd>M</kbd> {micEnabled ? 'mute mic' : 'unmute mic'} · <kbd>T</kbd> test voice
           {voice && (
             <>
               {' · '}
